@@ -157,6 +157,7 @@ export default function DispositionPage() {
   const [strat, setStrat] = useState('S1');
   const [statusF, setStatusF] = useState('live');
   const [onlyHit, setOnlyHit] = useState(false);
+  const [showDecl, setShowDecl] = useState(false); // 跌幅處置預設隱藏
   const [sortKey, setSortKey] = useState('boost');
   const accent = useCssVar('--app-accent', '#1f6feb');
   const devUrl = useBaseUrl('/dev/disposition_dry.json');
@@ -196,6 +197,7 @@ export default function DispositionPage() {
     let r = main?.events || [];
     if (statusF === 'live') r = r.filter((e) => e.status !== 'released');
     else if (statusF !== 'all') r = r.filter((e) => e.status === statusF);
+    if (!showDecl) r = r.filter((e) => !e.decline);
     if (onlyHit) r = r.filter((e) => flagOf(e, strat));
     const key = {
       boost: (a, b) => (Number(!!b.flags?.pick) - Number(!!a.flags?.pick)) || ((b.nBoost || 0) - (a.nBoost || 0)) || ((b.f?.rel || 0) - (a.f?.rel || 0)),
@@ -204,7 +206,7 @@ export default function DispositionPage() {
       rel: (a, b) => (b.f?.rel || 0) - (a.f?.rel || 0),
     }[sortKey];
     return [...r].sort(key);
-  }, [main, statusF, onlyHit, strat, sortKey]);
+  }, [main, statusF, onlyHit, showDecl, strat, sortKey]);
 
   const addOrder = (e) => {
     if (!paper) return;
@@ -220,10 +222,11 @@ export default function DispositionPage() {
   if (!main) return <div className={s.root}><h1 className={s.title}>處置股</h1><div className={s.empty}>載入中…</div></div>;
 
   const g = main.guide || {};
-  const buys = (g.buys || []).map((id) => evMap[id]).filter(Boolean);
-  const sells = (g.sells || []).map((id) => evMap[id]).filter(Boolean);
+  const vis = (e) => e && (showDecl || !e.decline);
+  const buys = (g.buys || []).map((id) => evMap[id]).filter(vis);
+  const sells = (g.sells || []).map((id) => evMap[id]).filter(vis);
   const buyHit = buys.filter((e) => flagOf(e, strat));
-  const upcoming = (g.upcoming || []).map((u) => evMap[u.id]).filter(Boolean).sort((a, b) => a.planEntry.localeCompare(b.planEntry));
+  const upcoming = (g.upcoming || []).map((u) => evMap[u.id]).filter(vis).sort((a, b) => a.planEntry.localeCompare(b.planEntry));
   const mk = main.market || {};
   const ps = paper ? paperStats(paper.orders || []) : null;
 
@@ -301,6 +304,7 @@ export default function DispositionPage() {
             {[['live', '處置中與即將開始'], ['active', '處置中'], ['upcoming', '即將開始'], ['released', '已出關'], ['all', '全部']].map(([k, l]) => <button key={k} type="button" className={statusF === k ? s.on : ''} onClick={() => setStatusF(k)}>{l}</button>)}
           </div>
           <label><input type="checkbox" checked={onlyHit} onChange={(e) => setOnlyHit(e.target.checked)} /> 只顯示符合「{stratInfo.label}」</label>
+          <button type="button" className={showDecl ? s.btnPrimary : s.btn} aria-pressed={showDecl} onClick={() => setShowDecl((v) => !v)}>{showDecl ? '隱藏跌幅處置' : '顯示跌幅處置'}</button>
           <span className={s.soft}>排序：</span>
           <div className={s.seg}>
             {[['boost', '加碼條件數'], ['rel', '相對成交值'], ['entry', '買進日'], ['start', '處置開始']].map(([k, l]) => <button key={k} type="button" className={sortKey === k ? s.on : ''} onClick={() => setSortKey(k)}>{l}</button>)}
