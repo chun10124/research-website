@@ -18,7 +18,7 @@ import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '../../utils/firebaseConfig';
 import { fetchYahooHistoricalPriceVolumeMaps } from '../StockAnalysis/api/stockApi';
 import SEED from './dispositionSeed.json';
-import { COST_RT, BORROW_RATE, SIM_START_EQUITY, SIM_K, SIM_LIQ, REL_WINDOW, TRACK_KEYS, STRATEGIES, evaluate, taipeiToday, nextWeekday } from './dispositionRules';
+import { ENTRY_DAY, COST_RT, BORROW_RATE, SIM_START_EQUITY, SIM_K, SIM_LIQ, REL_WINDOW, TRACK_KEYS, STRATEGIES, evaluate, taipeiToday, nextWeekday } from './dispositionRules';
 
 const SCHEMA = 1;
 const SIM_SCHEMA = 2; // 2：四個策略各一個帳戶 { S1, S2, S3, S4 }
@@ -161,7 +161,7 @@ function median(a) {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
-/** 以 asOf（含）為止的資料算因子；asOf 為處置第 3 日時即為進場決策時點。只算策略用到的：相對成交值、投信 5 日、處置期間融資、大盤月線 */
+/** 以 asOf（含）為止的資料算因子；asOf 為進場日的前一個交易日時即為決策時點。只算策略用到的：相對成交值、投信 5 日、處置期間融資、大盤月線 */
 function computeFactors(ev, bars, inst, margin, M, asOf, relThr) {
   const b = bars.filter((x) => x[0] <= asOf);
   const f = { asOf };
@@ -277,7 +277,7 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
       if (fetched.length) e.barsFull = fetched;
     }
     const bars = e.barsFull || e.bars || [];
-    // 決策時點：已過第 3 日用第 3 日；否則用 asOf
+    // 決策時點：已過進場前一日就用該日；否則用 asOf
     const fAsOf = decisionDate && decisionDate <= asOf ? decisionDate : asOf;
     if (!frozen && status !== 'upcoming' && bars.length) {
       let inst = null, margin = null;
@@ -376,7 +376,7 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
   return { asOf, events: events.length, buys: buys.length, sells: sells.length, relThr, bytes, out, finmindCount, quotaHit };
 }
 
-const ENTRY_IDX = 3; // 第 4 個交易日（0 起算）
+const ENTRY_IDX = ENTRY_DAY - 1; // 進場日（0 起算）；決策時點為其前一個交易日收盤
 
 /**
  * 自動模擬（每個策略一個帳戶）：逐交易日處理 開盤出場 → 開盤進場（前一晚的待買清單）→ 收盤評價。

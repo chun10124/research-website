@@ -7,7 +7,7 @@ import { doc, getDoc } from 'firebase/firestore';
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 import useBaseUrl from '@docusaurus/useBaseUrl';
 import { db } from '../utils/firebaseConfig';
-import { CONDS, STRATEGIES, RULE_TEXT, COST_RT, TRACK_KEYS, trackLabel } from '../features/Disposition/dispositionRules';
+import { CONDS, STRATEGIES, RULE_TEXT, COST_RT, TRACK_KEYS, ENTRY_DAY, trackLabel } from '../features/Disposition/dispositionRules';
 import s from './DispositionPage.module.css';
 
 const pct = (v, d = 1) => (v == null || !Number.isFinite(v) ? '—' : `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v * 100).toFixed(d)}%`);
@@ -185,7 +185,7 @@ export default function DispositionPage() {
       </div>
       <details className={s.ruleBox}>
         <summary>規則與回測</summary>
-        <p className={s.rule}>{stratInfo.rule}。<br /><span className={s.soft}>回測（排除跌幅處置）：IS 年化／回檔 {stratInfo.bt.is}，OOS {stratInfo.bt.oos}，實際成交勝率 {stratInfo.bt.win}；8/10–10/6 {stratInfo.bt.n1}，10/7 起 {stratInfo.bt.n2}</span><br /><span className={s.soft}>{RULE_TEXT}</span></p>
+        <p className={s.rule}>{stratInfo.rule}。<br /><span className={s.soft}>回測（排除跌幅處置，{stratInfo.bt.note}）：IS 年化／回檔 {stratInfo.bt.is}，OOS {stratInfo.bt.oos}，實際成交勝率 {stratInfo.bt.win}；8/10–10/6 {stratInfo.bt.n1}，10/7 起 {stratInfo.bt.n2}</span><br /><span className={s.soft}>{RULE_TEXT}</span></p>
       </details>
       {!(mk.TAIEX?.up || mk.TPEx?.up) && <div className={s.notice}>上市、上櫃都在月線下，四個策略都暫停開新倉（已持有的照原規則出關賣出）。</div>}
 
@@ -197,7 +197,7 @@ export default function DispositionPage() {
             <div className={`${s.guideHead} ${s.buy}`}>買進・{stratInfo.label}</div>
             {buyHit.length ? (
               <ol className={s.list}>{buyHit.map((e) => <li key={e.id}><b>{e.code} {e.name}</b>　部位 {e.flags[`w_${strat}`]} 倍（加碼條件 {e.nBoost}/3）　<span className={s.soft}>預計 {md(e.planExit)} 開盤賣</span></li>)}</ol>
-            ) : <div className={s.empty}>無。{buys.length ? `共 ${buys.length} 檔明天進入第 4 日，但不符合所選策略。` : '明天沒有進入處置第 4 日的股票。'}</div>}
+            ) : <div className={s.empty}>無。{buys.length ? `共 ${buys.length} 檔明天進入第 ${ENTRY_DAY} 日，但不符合所選策略。` : `明天沒有進入處置第 ${ENTRY_DAY} 日的股票。`}</div>}
           </div>
           <div className={s.guideBox}>
             <div className={`${s.guideHead} ${s.sell}`}>賣出（出關日）</div>
@@ -208,7 +208,7 @@ export default function DispositionPage() {
         </div>
         {upcoming.length > 0 && (
           <details style={{ marginTop: 10 }}>
-            <summary>接下來的預計買進日（{upcoming.length} 檔，第 3 日收盤後才確定是否符合策略與部位倍數）</summary>
+            <summary>接下來的預計買進日（{upcoming.length} 檔，第 {ENTRY_DAY - 1} 日收盤後才確定是否符合策略與部位倍數）</summary>
             <div className={s.tableWrap}>
               <table className={s.table}>
                 <thead><tr><th>預計買進</th><th>預計賣出</th><th>股票</th><th>次數</th><th>目前進度</th><th>目前符合</th></tr></thead>
@@ -261,7 +261,7 @@ export default function DispositionPage() {
                     <ValCell show={!pre} ok={e.conds?.trustBuy} txt={f.t5 != null ? pct(f.t5) : null} />
                     <ValCell show={!pre} ok={e.conds?.mgDown} txt={f.disMg != null ? pct(f.disMg) : null} />
                     <td className={s.num}>{pre ? '—' : e.nBoost}</td>
-                    <td>{pre ? <span className={s.soft}>第 3 日收盤後判定</span> : <StratBadges e={e} strat={strat} />}{e.lockUp && <span className={s.badgeWarn}>一字漲停</span>}</td>
+                    <td>{pre ? <span className={s.soft}>第 {ENTRY_DAY - 1} 日收盤後判定</span> : <StratBadges e={e} strat={strat} />}{e.lockUp && <span className={s.badgeWarn}>一字漲停</span>}</td>
                     <td className={`${s.num} ${cls(e.ret)}`} title={e.entryPx ? `進場 ${e.entryPx}${e.exitPx ? `，出場 ${e.exitPx}` : `，最新 ${e.last?.c}，尚未出關`}（已扣成本）` : ''}>{e.ret != null ? pct(e.ret) : '—'}</td>
                   </tr>
                 );
@@ -269,7 +269,7 @@ export default function DispositionPage() {
             </tbody>
           </table>
         </div>
-        <div className={s.legend}>✓ 符合條件、✗ 不符合。因子以處置第 3 日收盤為準。報酬為第 4 日開盤買、出關日開盤賣（已扣成本，未出關者以最新收盤估）。點欄位標題可排序。</div>
+        <div className={s.legend}>✓ 符合條件、✗ 不符合。因子以處置第 {ENTRY_DAY - 1} 日收盤為準。報酬為第 {ENTRY_DAY} 日開盤買、出關日開盤賣（已扣成本，未出關者以最新收盤估）。點欄位標題可排序。</div>
       </section>
 
       {/* 進場日比較（預設收合） */}
@@ -300,7 +300,7 @@ export default function DispositionPage() {
                     <th className={s.num}>t 值</th></tr></thead>
                   <tbody>{tb.map((r) => (
                     <tr key={r.k} className={best && best.k === r.k ? s.rowHit : ''}>
-                      <td>{trackLabel(r.k)}{r.k === 4 && <span className={s.soft}>（目前規則）</span>}</td>
+                      <td>{trackLabel(r.k)}{r.k === ENTRY_DAY && <span className={s.soft}>（目前規則）</span>}{r.k === 4 && ENTRY_DAY !== 4 && <span className={s.soft}>（研究回測）</span>}</td>
                       <td className={s.num}>{r.n}</td>
                       <td className={s.num}>{r.win != null ? `${Math.round(r.win * 100)}%` : '—'}</td>
                       {isStrat ? <><td className={`${s.num} ${cls(r.wStd)}`}>{pct(r.wStd, 2)}</td><td className={`${s.num} ${cls(r.wTier)}`}>{pct(r.wTier, 2)}</td><td className={`${s.num} ${cls(r.mean)}`}>{pct(r.mean, 2)}</td></>
@@ -321,7 +321,7 @@ export default function DispositionPage() {
 
       {/* 自動模擬：四個策略 */}
       <section className={s.card}>
-        <h2 className={s.cardTitle}>自動模擬 <span className={s.sub}>{sims?.S1 ? `${sims.S1.startDate} 起，四個帳戶各 1,000 萬，每日收盤後依規則自動買賣（成本與借款利息已扣）` : '尚未開始'}</span></h2>
+        <h2 className={s.cardTitle}>自動模擬 <span className={s.sub}>{sims?.S1 ? `${sims.S1.startDate} 起，四個帳戶各 ${money(sims.S1.startEquity)} 元，每日收盤後依規則自動買賣（成本與借款利息已扣）` : '尚未開始'}</span></h2>
         {sims?.S1 && (
           <>
             <div className={s.tableWrap}>
