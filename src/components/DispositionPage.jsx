@@ -1,122 +1,68 @@
 /* src/components/DispositionPage.jsx
- * 處置股交易頁：交易引導、追蹤表（策略篩選＋9 項因子）、策略 A 自動模擬、手動模擬。
+ * 處置股交易頁：交易引導、追蹤表（策略篩選＋5 項條件）、進場日比較、四個策略的自動模擬。
  * 資料：每日同步預算好的 ibdRsMeta/disposition、ibdRsMeta/dispositionSim（公開讀取）。
- * 手動模擬存 disposition_paper/main（只有擁有者可讀寫）；未登入或規則未發布時改存在這台裝置（localStorage）。
  */
-import React, { useEffect, useMemo, useState, useCallback } from 'react';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import React, { useEffect, useMemo, useState } from 'react';
+import { doc, getDoc } from 'firebase/firestore';
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 import useBaseUrl from '@docusaurus/useBaseUrl';
 import { db } from '../utils/firebaseConfig';
-import { useAuth } from '../utils/useAuth';
-import { CONDS, STRATEGIES, RULE_TEXT, COST_RT, TRACK_KEYS, trackLabel, nextWeekday } from '../features/Disposition/dispositionRules';
+import { CONDS, STRATEGIES, RULE_TEXT, COST_RT, TRACK_KEYS, trackLabel } from '../features/Disposition/dispositionRules';
 import s from './DispositionPage.module.css';
 
-const PAPER_REF = () => doc(db, 'disposition_paper', 'main');
-const LS_KEY = 'dispositionPaper.v1';
 const pct = (v, d = 1) => (v == null || !Number.isFinite(v) ? '—' : `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v * 100).toFixed(d)}%`);
 const money = (v) => (v == null || !Number.isFinite(v) ? '—' : `${v < 0 ? '−' : ''}${Math.abs(Math.round(v)).toLocaleString()}`);
 const cls = (v) => (v == null ? '' : v > 0 ? s.up : v < 0 ? s.down : '');
 const md = (d) => (d ? d.slice(5).replace('-', '/') : '—');
-const STATUS = { upcoming: '即將開始', active: '處置中', released: '已出關' };
 const flagOf = (e, k) => !!e.flags?.[k];
 
-function useCssVar(name, fallback) {
-  const [v, setV] = useState(fallback);
+/* ── 小元件 ─────────────────────────────────────────────── */
+// 四個策略：同一加碼方式同色（標準藍、加權橘），槓桿版用虛線
+const SIM_STYLE = { S1: { hue: 0, dash: '' }, S2: { hue: 0, dash: '6 4' }, S3: { hue: 1, dash: '' }, S4: { hue: 1, dash: '6 4' } };
+function useDark() {
+  const [dark, setDark] = useState(false);
   useEffect(() => {
-    const read = () => setV(getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback);
+    const read = () => setDark(document.documentElement.getAttribute('data-theme') === 'dark');
     read();
     const ob = new MutationObserver(read);
     ob.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     return () => ob.disconnect();
-  }, [name, fallback]);
-  return v;
+  }, []);
+  return dark;
 }
+const hueColor = (hue, dark) => (hue === 0 ? (dark ? '#3987e5' : '#2a78d6') : (dark ? '#d95926' : '#eb6834'));
 
-/* ── 手動模擬：存取 ─────────────────────────────────────────── */
-function usePaper(user) {
-  const [paper, setPaper] = useState(null);
-  const [where, setWhere] = useState('local'); // 'cloud' | 'local'
-  const [note, setNote] = useState('');
-  useEffect(() => {
-    let alive = true;
-    const local = () => { try { return JSON.parse(localStorage.getItem(LS_KEY) || 'null'); } catch { return null; } };
-    (async () => {
-      const blank = { capital: 10_000_000, perTrade: 2_000_000, orders: [] };
-      if (user) {
-        try {
-          const snap = await getDoc(PAPER_REF());
-          if (!alive) return;
-          setPaper(snap.exists() ? JSON.parse(snap.data().json || 'null') || blank : local() || blank);
-          setWhere('cloud'); setNote('');
-          return;
-        } catch (e) {
-          if (!alive) return;
-          setNote('雲端儲存未開放（Firestore 規則尚未加入 disposition_paper），目前存在這台裝置。');
-        }
-      } else {
-        setNote('未登入：手動模擬存在這台裝置的瀏覽器。登入後可存到雲端。');
-      }
-      setPaper(local() || blank); setWhere('local');
-    })();
-    return () => { alive = false; };
-  }, [user]);
-  const save = useCallback(async (next) => {
-    setPaper(next);
-    try { localStorage.setItem(LS_KEY, JSON.stringify(next)); } catch { /* 空間不足時略過 */ }
-    if (where === 'cloud') {
-      try { await setDoc(PAPER_REF(), { json: JSON.stringify(next), updatedAt: Date.now() }); }
-      catch (e) { setWhere('local'); setNote('雲端寫入失敗，改存在這台裝置：' + (e?.message || e)); }
-    }
-  }, [where]);
-  return { paper, save, where, note };
-}
-
-/** 手動單：用事件日 K 補上成交價（開盤）；已成交的價格存回單子，之後不再依賴日 K */
-function resolveOrders(orders, evMap) {
-  let changed = false;
-  const out = orders.map((o) => {
-    const e = evMap[o.eventId];
-    const bar = (d) => e?.bars?.find((x) => x[0] === d);
-    const n = { ...o };
-    if (!n.entryPx && n.buyDate) { const b = bar(n.buyDate); if (b) { n.entryPx = b[1]; changed = true; } }
-    if (n.entryPx && !n.exitPx && n.sellDate) { const b = bar(n.sellDate); if (b) { n.exitPx = b[1]; changed = true; } }
-    const lb = e?.bars?.[e.bars.length - 1];
-    n.lastPx = lb ? lb[4] : n.lastPx; n.lastDate = lb ? lb[0] : n.lastDate;
-    return n;
-  });
-  return { out, changed };
-}
-
-function paperStats(orders) {
-  const closed = orders.filter((o) => o.entryPx && o.exitPx);
-  const open = orders.filter((o) => o.entryPx && !o.exitPx);
-  const pend = orders.filter((o) => !o.entryPx);
-  const r = (o, px) => px / o.entryPx - 1 - (o.exitPx ? COST_RT : COST_RT / 2);
-  const realized = closed.reduce((a, o) => a + o.amount * r(o, o.exitPx), 0);
-  const unreal = open.reduce((a, o) => a + (o.lastPx ? o.amount * r(o, o.lastPx) : 0), 0);
-  const wins = closed.filter((o) => r(o, o.exitPx) > 0).length;
-  const avg = closed.length ? closed.reduce((a, o) => a + r(o, o.exitPx), 0) / closed.length : null;
-  return { closed, open, pend, realized, unreal, wins, avg, r };
-}
-
-/* ── 小元件 ────────────────────────────────────────────────── */
-function EqChart({ data, color }) {
-  if (!data || data.length < 2) return <div className={s.empty}>模擬剛開始，累積兩個交易日以上才會畫出淨值曲線。</div>;
-  const rows = data.map(([d, v]) => ({ d, v: v / data[0][1] }));
+function MultiEqChart({ sims, dark }) {
+  const keys = STRATEGIES.map((x) => x.key).filter((k) => sims?.[k]?.curve?.length);
+  const longest = Math.max(0, ...keys.map((k) => sims[k].curve.length));
+  if (longest < 2) return <div className={s.empty}>模擬剛開始，累積兩個交易日以上才會畫出淨值曲線。</div>;
+  const byDate = {};
+  for (const k of keys) { const c = sims[k].curve; const base = c[0][1]; for (const [d, v] of c) (byDate[d] ||= { d })[k] = v / base; }
+  const rows = Object.values(byDate).sort((a, b) => a.d.localeCompare(b.d));
   return (
-    <div style={{ width: '100%', height: 220 }}>
+    <div style={{ width: '100%', height: 240 }}>
       <ResponsiveContainer>
         <LineChart data={rows} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
           <CartesianGrid stroke="var(--app-border)" vertical={false} />
           <XAxis dataKey="d" tickFormatter={md} tick={{ fontSize: 11, fill: 'var(--app-text-soft)' }} minTickGap={24} />
           <YAxis tickFormatter={(v) => `${((v - 1) * 100).toFixed(0)}%`} tick={{ fontSize: 11, fill: 'var(--app-text-soft)' }} width={44} domain={['auto', 'auto']} />
-          <Tooltip formatter={(v) => pct(v - 1)} labelFormatter={(l) => l} contentStyle={{ background: 'var(--app-surface)', border: '1px solid var(--app-border)', color: 'var(--app-text)' }} />
-          <Line type="monotone" dataKey="v" stroke={color} strokeWidth={2} dot={false} isAnimationActive={false} name="淨值" />
+          <Tooltip formatter={(v, n) => [pct(v - 1), STRATEGIES.find((x) => x.key === n)?.label || n]} labelFormatter={(l) => l} contentStyle={{ background: 'var(--app-surface)', border: '1px solid var(--app-border)', color: 'var(--app-text)' }} />
+          {keys.map((k) => <Line key={k} type="monotone" dataKey={k} stroke={hueColor(SIM_STYLE[k].hue, dark)} strokeDasharray={SIM_STYLE[k].dash} strokeWidth={2} dot={false} isAnimationActive={false} />)}
         </LineChart>
       </ResponsiveContainer>
     </div>
   );
+}
+
+function statsOf(sim) {
+  if (!sim) return null;
+  let peak = -Infinity, mdd = 0;
+  for (const [, v] of sim.curve || []) { peak = Math.max(peak, v); mdd = Math.min(mdd, v / peak - 1); }
+  const cl = sim.closed || [];
+  const tw = sim.bench?.TAIEX && sim.bench?.now?.TAIEX ? sim.bench.now.TAIEX / sim.bench.TAIEX - 1 : null;
+  const tp = sim.bench?.TPEx && sim.bench?.now?.TPEx ? sim.bench.now.TPEx / sim.bench.TPEx - 1 : null;
+  return { ret: sim.equity / sim.startEquity - 1, mdd, n: cl.length, win: cl.length ? cl.filter((t) => t.ret > 0).length / cl.length : null,
+    avg: cl.length ? cl.reduce((a, t) => a + t.ret, 0) / cl.length : null, tw, tp };
 }
 
 function SortTh({ k, cur, set, cls: c = '', title, children }) {
@@ -154,7 +100,6 @@ function StratBadges({ e, strat }) {
 
 /* ── 主頁 ──────────────────────────────────────────────────── */
 export default function DispositionPage() {
-  const { user } = useAuth();
   const [main, setMain] = useState(null);
   const [sims, setSim] = useState(null);
   const [hist, setHist] = useState(null);
@@ -166,9 +111,8 @@ export default function DispositionPage() {
   const [onlyHit, setOnlyHit] = useState(false);
   const [showDecl, setShowDecl] = useState(false); // 跌幅處置預設隱藏
   const [sortKey, setSortKey] = useState('boost');
-  const accent = useCssVar('--app-accent', '#1f6feb');
+  const dark = useDark();
   const devUrl = useBaseUrl('/dev/disposition_dry.json');
-  const { paper, save, where, note } = usePaper(user);
 
   useEffect(() => {
     (async () => {
@@ -192,12 +136,6 @@ export default function DispositionPage() {
 
   const evMap = useMemo(() => Object.fromEntries((main?.events || []).map((e) => [e.id, e])), [main]);
 
-  // 手動單補成交價
-  useEffect(() => {
-    if (!paper || !main) return;
-    const { out, changed } = resolveOrders(paper.orders || [], evMap);
-    if (changed) save({ ...paper, orders: out });
-  }, [paper, main, evMap, save]);
 
   const stratInfo = STRATEGIES.find((x) => x.key === strat) || STRATEGIES[0];
   const rows = useMemo(() => {
@@ -215,15 +153,6 @@ export default function DispositionPage() {
     return [...r].sort(key);
   }, [main, statusF, onlyHit, showDecl, strat, sortKey]);
 
-  const addOrder = (e) => {
-    if (!paper) return;
-    if ((paper.orders || []).some((o) => o.eventId === e.id && !o.exitPx)) return;
-    const o = { id: `${e.id}_${Date.now()}`, eventId: e.id, code: e.code, name: e.name, buyDate: e.entryDate || e.planEntry, sellDate: e.exitDate || e.planExit, amount: paper.perTrade, createdAt: Date.now() };
-    const { out } = resolveOrders([...(paper.orders || []), o], evMap);
-    save({ ...paper, orders: out });
-  };
-  const updOrder = (id, patch) => save({ ...paper, orders: paper.orders.map((o) => (o.id === id ? { ...o, ...patch } : o)) });
-  const delOrder = (id) => save({ ...paper, orders: paper.orders.filter((o) => o.id !== id) });
 
   if (err) return <div className={s.root}><h1 className={s.title}>處置股</h1><div className={s.notice}>{err}</div></div>;
   if (!main) return <div className={s.root}><h1 className={s.title}>處置股</h1><div className={s.empty}>載入中…</div></div>;
@@ -235,21 +164,8 @@ export default function DispositionPage() {
   const buyHit = buys.filter((e) => flagOf(e, strat));
   const upcoming = (g.upcoming || []).map((u) => evMap[u.id]).filter(vis).sort((a, b) => a.planEntry.localeCompare(b.planEntry));
   const mk = main.market || {};
-  const ps = paper ? paperStats(paper.orders || []) : null;
 
-  // 自動模擬統計（所選策略的帳戶）
   const sim = sims?.[strat] || null;
-  const simStats = (() => {
-    if (!sim) return null;
-    const c = sim.curve || [];
-    let peak = -Infinity, mdd = 0;
-    for (const [, v] of c) { peak = Math.max(peak, v); mdd = Math.min(mdd, v / peak - 1); }
-    const cl = sim.closed || [];
-    const wins = cl.filter((t) => t.ret > 0).length;
-    const tw = sim.bench?.TAIEX && sim.bench?.now?.TAIEX ? sim.bench.now.TAIEX / sim.bench.TAIEX - 1 : null;
-    const tp = sim.bench?.TPEx && sim.bench?.now?.TPEx ? sim.bench.now.TPEx / sim.bench.TPEx - 1 : null;
-    return { ret: sim.equity / sim.startEquity - 1, mdd, n: cl.length, win: cl.length ? wins / cl.length : null, avg: cl.length ? cl.reduce((a, t) => a + t.ret, 0) / cl.length : null, tw, tp };
-  })();
 
   return (
     <div className={s.root}>
@@ -271,7 +187,7 @@ export default function DispositionPage() {
         <summary>規則與回測</summary>
         <p className={s.rule}>{stratInfo.rule}。<br /><span className={s.soft}>回測（排除跌幅處置）：IS 年化／回檔 {stratInfo.bt.is}，OOS {stratInfo.bt.oos}，實際成交勝率 {stratInfo.bt.win}；8/10–10/6 {stratInfo.bt.n1}，10/7 起 {stratInfo.bt.n2}</span><br /><span className={s.soft}>{RULE_TEXT}</span></p>
       </details>
-      {strat === 'A' && !(mk.TAIEX?.up || mk.TPEx?.up) && <div className={s.notice}>目前加權與櫃買都低於 20 日均線，策略 A 暫停開新倉（已持有的照原規則出關賣出）。</div>}
+      {!(mk.TAIEX?.up || mk.TPEx?.up) && <div className={s.notice}>上市、上櫃都在月線下，四個策略都暫停開新倉（已持有的照原規則出關賣出）。</div>}
 
       {/* 交易引導 */}
       <section className={s.card}>
@@ -325,16 +241,14 @@ export default function DispositionPage() {
                 <th className={s.num} title="進場前 5 日投信淨買超占成交量，✓ 為買超">投信</th>
                 <th className={s.num} title="處置前一日至進場前一日融資餘額變化，✓ 為減少 5–20%">融資</th>
                 <SortTh k="boost" cur={sortKey} set={setSortKey} cls={s.num} title="二次、投信、融資三項符合幾項">加碼</SortTh>
-                <th>判斷（{stratInfo.label}）</th><th className={s.num}>報酬</th><th />
+                <th>判斷（{stratInfo.label}）</th><th className={s.num}>報酬</th>
               </tr>
             </thead>
             <tbody>
               {rows.map((e) => {
                 const f = e.f || {};
                 const hit = flagOf(e, strat);
-                const held = paper?.orders?.some((o) => o.eventId === e.id && !o.exitPx);
                 const pre = e.status === 'upcoming';
-                const canBuy = e.entryPossible && (pre || (e.status === 'active' && e.dayIdx < 4));
                 return (
                   <tr key={e.id} className={hit && e.status !== 'released' ? s.rowHit : ''}>
                     <td title={`${e.market === 'TWSE' ? '上市' : '上櫃'}・${e.reason || ''}`}><b>{e.code}</b> {e.name}{e.round === 2 && <span className={s.soft}>・二次</span>}</td>
@@ -349,7 +263,6 @@ export default function DispositionPage() {
                     <td className={s.num}>{pre ? '—' : e.nBoost}</td>
                     <td>{pre ? <span className={s.soft}>第 3 日收盤後判定</span> : <StratBadges e={e} strat={strat} />}{e.lockUp && <span className={s.badgeWarn}>一字漲停</span>}</td>
                     <td className={`${s.num} ${cls(e.ret)}`} title={e.entryPx ? `進場 ${e.entryPx}${e.exitPx ? `，出場 ${e.exitPx}` : `，最新 ${e.last?.c}，尚未出關`}（已扣成本）` : ''}>{e.ret != null ? pct(e.ret) : '—'}</td>
-                    <td>{canBuy ? <button type="button" className={held ? s.btn : s.btnPrimary} disabled={held || !paper} onClick={() => addOrder(e)}>{held ? '已下單' : '模擬買進'}</button> : null}</td>
                   </tr>
                 );
               })}
@@ -406,94 +319,62 @@ export default function DispositionPage() {
         );
       })()}
 
-      {/* 自動模擬 */}
+      {/* 自動模擬：四個策略 */}
       <section className={s.card}>
-        <h2 className={s.cardTitle}>自動模擬：{stratInfo.label} <span className={s.sub}>{sim ? `${sim.startDate} 起，每日收盤後依規則自動買賣（同時最多 ${sim.params?.K} 檔、${sim.params?.cap > 1 ? `總部位上限 ${sim.params.cap} 倍、借款利息已扣` : '不借錢'}、成本已扣）` : '尚未開始'}</span></h2>
-        {sim && simStats && (
+        <h2 className={s.cardTitle}>自動模擬 <span className={s.sub}>{sims?.S1 ? `${sims.S1.startDate} 起，四個帳戶各 1,000 萬，每日收盤後依規則自動買賣（成本與借款利息已扣）` : '尚未開始'}</span></h2>
+        {sims?.S1 && (
           <>
-            <div className={s.stats}>
-              <div className={s.stat}><div className={s.statLabel}>權益</div><div className={s.statVal}>{money(sim.equity)}</div></div>
-              <div className={s.stat}><div className={s.statLabel}>總報酬</div><div className={`${s.statVal} ${cls(simStats.ret)}`}>{pct(simStats.ret)}</div></div>
-              <div className={s.stat}><div className={s.statLabel}>同期上市／上櫃指數</div><div className={s.statVal}><span className={cls(simStats.tw)}>{pct(simStats.tw)}</span>／<span className={cls(simStats.tp)}>{pct(simStats.tp)}</span></div></div>
-              <div className={s.stat}><div className={s.statLabel}>最大回檔</div><div className={s.statVal}>{pct(simStats.mdd)}</div></div>
-              <div className={s.stat}><div className={s.statLabel}>已平倉筆數／勝率</div><div className={s.statVal}>{simStats.n}／{simStats.win != null ? `${Math.round(simStats.win * 100)}%` : '—'}</div></div>
-              <div className={s.stat}><div className={s.statLabel}>平均每筆</div><div className={`${s.statVal} ${cls(simStats.avg)}`}>{pct(simStats.avg)}</div></div>
+            <div className={s.tableWrap}>
+              <table className={s.table}>
+                <thead><tr><th>策略</th><th className={s.num}>權益</th><th className={s.num}>總報酬</th><th className={s.num}>最大回檔</th><th className={s.num}>已平倉</th><th className={s.num}>勝率</th><th className={s.num}>平均每筆</th><th className={s.num}>持股</th><th>明日開盤待買</th></tr></thead>
+                <tbody>
+                  {STRATEGIES.map((x) => {
+                    const sm = sims[x.key]; const st = statsOf(sm);
+                    if (!sm) return null;
+                    return (
+                      <tr key={x.key} className={strat === x.key ? s.rowHit : ''} onClick={() => setStrat(x.key)} style={{ cursor: 'pointer' }}>
+                        <td><span className={s.lineKey} style={{ borderTopColor: hueColor(SIM_STYLE[x.key].hue, dark), borderTopStyle: SIM_STYLE[x.key].dash ? 'dashed' : 'solid' }} />{x.label}</td>
+                        <td className={s.num}>{money(sm.equity)}</td>
+                        <td className={`${s.num} ${cls(st.ret)}`}>{pct(st.ret)}</td>
+                        <td className={s.num}>{pct(st.mdd)}</td>
+                        <td className={s.num}>{st.n}</td>
+                        <td className={s.num}>{st.win != null ? `${Math.round(st.win * 100)}%` : '—'}</td>
+                        <td className={`${s.num} ${cls(st.avg)}`}>{pct(st.avg)}</td>
+                        <td className={s.num}>{sm.positions.length}</td>
+                        <td>{sm.pending?.buys?.length ? sm.pending.buys.map((b) => `${b.code}${b.w > 1 ? `×${b.w}` : ''}`).join('、') : <span className={s.soft}>無</span>}</td>
+                      </tr>
+                    );
+                  })}
+                  {(() => { const st = statsOf(sims.S1); return <tr className={s.soft}><td>對照：上市／上櫃指數</td><td /><td className={s.num}><span className={cls(st.tw)}>{pct(st.tw)}</span>／<span className={cls(st.tp)}>{pct(st.tp)}</span></td><td colSpan={6} /></tr>; })()}
+                </tbody>
+              </table>
             </div>
-            <EqChart data={sim.curve} color={accent} />
-            <div className={s.grid2} style={{ marginTop: 10 }}>
-              <div>
-                <div className={s.guideHead}>持股（{sim.positions.length}）</div>
-                {sim.positions.length ? (
-                  <div className={s.tableWrap}><table className={s.table}><thead><tr><th>股票</th><th>買進</th><th className={s.num}>買價</th><th className={s.num}>現價</th><th className={s.num}>報酬</th><th className={s.num}>部位</th><th>預計賣出</th></tr></thead>
-                    <tbody>{sim.positions.map((p) => { const r = p.last / p.entryPx - 1 - COST_RT / 2; return <tr key={p.id}><td>{p.code} {p.name}{p.w > 1 && <span className={s.badge}>×{p.w}</span>}</td><td>{md(p.entryDate)}</td><td className={s.num}>{p.entryPx}</td><td className={s.num}>{p.last}</td><td className={`${s.num} ${cls(r)}`}>{pct(r)}</td><td className={s.num}>{money(p.alloc)}</td><td>{md(p.exitPlan)}</td></tr>; })}</tbody></table></div>
-                ) : <div className={s.empty}>目前空手。</div>}
-                <div className={s.legend}>明日開盤待買：{sim.pending?.buys?.length ? sim.pending.buys.map((b) => `${b.code} ${b.name}${b.w > 1 ? `（${b.w} 倍）` : ''}`).join('、') : '無'}</div>
-              </div>
-              <div>
-                <div className={s.guideHead}>已平倉（{(sim.closed || []).length}）</div>
-                {(sim.closed || []).length ? (
-                  <div className={s.tableWrap}><table className={s.table}><thead><tr><th>股票</th><th>買進</th><th>賣出</th><th className={s.num}>報酬</th><th className={s.num}>損益</th></tr></thead>
-                    <tbody>{[...sim.closed].reverse().slice(0, 40).map((t) => <tr key={t.id + t.exitDate}><td>{t.code} {t.name}</td><td>{md(t.entryDate)} {t.entryPx}</td><td>{md(t.exitDate)} {t.exitPx}</td><td className={`${s.num} ${cls(t.ret)}`}>{pct(t.ret)}</td><td className={`${s.num} ${cls(t.pnl)}`}>{money(t.pnl)}</td></tr>)}</tbody></table></div>
-                ) : <div className={s.empty}>尚無平倉紀錄。</div>}
-              </div>
-            </div>
+            <MultiEqChart sims={sims} dark={dark} />
+            {sim && (
+              <details style={{ marginTop: 10 }}>
+                <summary>{stratInfo.label} 的持股與成交紀錄（點上表切換策略）</summary>
+                <div className={s.grid2} style={{ marginTop: 8 }}>
+                  <div>
+                    <div className={s.guideHead}>持股（{sim.positions.length}）</div>
+                    {sim.positions.length ? (
+                      <div className={s.tableWrap}><table className={s.table}><thead><tr><th>股票</th><th>買進</th><th className={s.num}>買價</th><th className={s.num}>現價</th><th className={s.num}>報酬</th><th className={s.num}>部位</th><th>預計賣出</th></tr></thead>
+                        <tbody>{sim.positions.map((p) => { const r = p.last / p.entryPx - 1 - COST_RT / 2; return <tr key={p.id}><td>{p.code} {p.name}{p.w > 1 && <span className={s.badge}>×{p.w}</span>}</td><td>{md(p.entryDate)}</td><td className={s.num}>{p.entryPx}</td><td className={s.num}>{p.last}</td><td className={`${s.num} ${cls(r)}`}>{pct(r)}</td><td className={s.num}>{money(p.alloc)}</td><td>{md(p.exitPlan)}</td></tr>; })}</tbody></table></div>
+                    ) : <div className={s.empty}>目前空手。</div>}
+                  </div>
+                  <div>
+                    <div className={s.guideHead}>已平倉（{(sim.closed || []).length}）</div>
+                    {(sim.closed || []).length ? (
+                      <div className={s.tableWrap}><table className={s.table}><thead><tr><th>股票</th><th>買進</th><th>賣出</th><th className={s.num}>報酬</th><th className={s.num}>損益</th></tr></thead>
+                        <tbody>{[...sim.closed].reverse().slice(0, 40).map((t) => <tr key={t.id + t.exitDate}><td>{t.code} {t.name}{t.w > 1 && <span className={s.badge}>×{t.w}</span>}</td><td>{md(t.entryDate)} {t.entryPx}</td><td>{md(t.exitDate)} {t.exitPx}</td><td className={`${s.num} ${cls(t.ret)}`}>{pct(t.ret)}</td><td className={`${s.num} ${cls(t.pnl)}`}>{money(t.pnl)}</td></tr>)}</tbody></table></div>
+                    ) : <div className={s.empty}>尚無平倉紀錄。</div>}
+                  </div>
+                </div>
+              </details>
+            )}
           </>
         )}
       </section>
 
-      {/* 手動模擬 */}
-      <section className={s.card}>
-        <h2 className={s.cardTitle}>手動模擬 <span className={s.sub}>在追蹤表按「模擬買進」：以預計買進日開盤成交、預計出關日開盤賣出，可改日期或刪除</span></h2>
-        {note && <div className={s.notice}>{note}</div>}
-        {paper && ps && (
-          <>
-            <div className={s.filters}>
-              <label>每筆金額 <input className={s.input} type="number" step="100000" min="0" value={paper.perTrade} onChange={(e) => save({ ...paper, perTrade: Number(e.target.value) || 0 })} /></label>
-              <label>起始資金 <input className={s.input} type="number" step="1000000" min="0" value={paper.capital} onChange={(e) => save({ ...paper, capital: Number(e.target.value) || 0 })} /></label>
-              <span className={s.soft}>儲存位置：{where === 'cloud' ? '雲端（Firestore）' : '這台裝置'}</span>
-            </div>
-            <div className={s.stats}>
-              <div className={s.stat}><div className={s.statLabel}>已實現損益</div><div className={`${s.statVal} ${cls(ps.realized)}`}>{money(ps.realized)}</div></div>
-              <div className={s.stat}><div className={s.statLabel}>未實現損益</div><div className={`${s.statVal} ${cls(ps.unreal)}`}>{money(ps.unreal)}</div></div>
-              <div className={s.stat}><div className={s.statLabel}>總報酬（對起始資金）</div><div className={`${s.statVal} ${cls(ps.realized + ps.unreal)}`}>{paper.capital ? pct((ps.realized + ps.unreal) / paper.capital) : '—'}</div></div>
-              <div className={s.stat}><div className={s.statLabel}>已平倉／勝率</div><div className={s.statVal}>{ps.closed.length}／{ps.closed.length ? `${Math.round((ps.wins / ps.closed.length) * 100)}%` : '—'}</div></div>
-              <div className={s.stat}><div className={s.statLabel}>平均每筆</div><div className={`${s.statVal} ${cls(ps.avg)}`}>{pct(ps.avg)}</div></div>
-            </div>
-            {(paper.orders || []).length ? (
-              <div className={s.tableWrap}>
-                <table className={s.table}>
-                  <thead><tr><th>股票</th><th>狀態</th><th>買進日</th><th className={s.num}>買價</th><th>賣出日</th><th className={s.num}>賣價／現價</th><th className={s.num}>金額</th><th className={s.num}>報酬</th><th className={s.num}>損益</th><th /></tr></thead>
-                  <tbody>
-                    {[...paper.orders].reverse().map((o) => {
-                      const px = o.exitPx || o.lastPx;
-                      const r = o.entryPx && px ? ps.r(o, px) : null;
-                      const st = !o.entryPx ? '待成交' : o.exitPx ? '已平倉' : '持有中';
-                      return (
-                        <tr key={o.id}>
-                          <td>{o.code} {o.name}</td>
-                          <td>{st}</td>
-                          <td>{o.entryPx ? md(o.buyDate) : <input className={s.input} type="date" value={o.buyDate} onChange={(e) => updOrder(o.id, { buyDate: e.target.value })} />}</td>
-                          <td className={s.num}>{o.entryPx ?? '—'}</td>
-                          <td>{o.exitPx ? md(o.sellDate) : <input className={s.input} type="date" value={o.sellDate || ''} onChange={(e) => updOrder(o.id, { sellDate: e.target.value })} />}</td>
-                          <td className={s.num}>{px ?? '—'}{!o.exitPx && o.lastPx ? <span className={s.soft}>（{md(o.lastDate)}）</span> : null}</td>
-                          <td className={s.num}>{money(o.amount)}</td>
-                          <td className={`${s.num} ${cls(r)}`}>{pct(r)}</td>
-                          <td className={`${s.num} ${cls(r)}`}>{r != null ? money(o.amount * r) : '—'}</td>
-                          <td>
-                            {o.entryPx && !o.exitPx && <button type="button" className={s.btn} onClick={() => updOrder(o.id, { sellDate: nextWeekday(main.asOf) })}>改下一交易日賣</button>}{' '}
-                            <button type="button" className={s.btn} onClick={() => delOrder(o.id)}>刪除</button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            ) : <div className={s.empty}>尚無模擬單。</div>}
-            <div className={s.legend}>成交價取該日開盤價（資料每日收盤後更新）；尚未到的日期會顯示「待成交」。報酬已扣處置期間交易成本（買賣合計約 {(COST_RT * 100).toFixed(2)}%）。</div>
-          </>
-        )}
-      </section>
     </div>
   );
 }

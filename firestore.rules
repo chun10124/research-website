@@ -36,7 +36,6 @@ service cloud.firestore {
     match /mindmaps/{doc}          { allow read, write: if isOwner(); }  // 心智圖
     match /investor_calendar/{doc} { allow read, write: if isOwner(); }  // 日曆
     match /subscriptions/{doc}     { allow read, write: if isOwner(); }  // 長線訂閱
-    match /disposition_paper/{doc} { allow read, write: if isOwner(); }  // 處置股手動模擬
 
     // 未列出的 collection 一律拒絕（這也是 Firestore 的預設行為，寫出來只是提醒）。
     // ⚠️ 若資料庫裡還有此檔未涵蓋的 collection，它們會被擋掉——

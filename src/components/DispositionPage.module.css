@@ -83,3 +83,4 @@ details > summary { cursor: pointer; color: var(--app-text-soft); font-size: 13p
 .sortTh { cursor: pointer; user-select: none; }
 .sortTh:hover { color: var(--app-text); }
 .valTxt { margin-right: 4px; font-variant-numeric: tabular-nums; }
+.lineKey { display: inline-block; width: 18px; border-top: 2px solid; vertical-align: middle; margin-right: 6px; }
