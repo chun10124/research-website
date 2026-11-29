@@ -18,9 +18,10 @@ import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '../../utils/firebaseConfig';
 import { fetchYahooHistoricalPriceVolumeMaps } from '../StockAnalysis/api/stockApi';
 import SEED from './dispositionSeed.json';
-import { COST_RT, SIM_START_EQUITY, SIM_K, SIM_CAP, SIM_LIQ, REL_WINDOW, TRACK_KEYS, evaluate, taipeiToday, nextWeekday } from './dispositionRules';
+import { COST_RT, BORROW_RATE, SIM_START_EQUITY, SIM_K, SIM_LIQ, REL_WINDOW, TRACK_KEYS, STRATEGIES, evaluate, taipeiToday, nextWeekday } from './dispositionRules';
 
 const SCHEMA = 1;
+const SIM_SCHEMA = 2; // 2：四個策略各一個帳戶 { S1, S2, S3, S4 }
 const MAIN_REF = () => doc(db, 'ibdRsMeta', 'disposition');
 const SIM_REF = () => doc(db, 'ibdRsMeta', 'dispositionSim');
 const HIST_REF = () => doc(db, 'ibdRsMeta', 'dispositionHist');
@@ -160,8 +161,8 @@ function median(a) {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
-/** 以 asOf（含）為止的資料算因子；asOf 為處置第 3 日時即為進場決策時點 */
-function computeFactors(ev, bars, inst, margin, M, asOf, relThr, rs) {
+/** 以 asOf（含）為止的資料算因子；asOf 為處置第 3 日時即為進場決策時點。只算策略用到的：相對成交值、投信 5 日、處置期間融資、大盤月線 */
+function computeFactors(ev, bars, inst, margin, M, asOf, relThr) {
   const b = bars.filter((x) => x[0] <= asOf);
   const f = { asOf };
   if (b.length >= 5) {
@@ -170,37 +171,22 @@ function computeFactors(ev, bars, inst, margin, M, asOf, relThr, rs) {
     const m20 = M.mkt20[asOf];
     f.rel = m20 ? (f.val20 / m20) * 1e4 : null;  // 萬分之
     f.relHigh = f.rel != null && relThr != null ? f.rel >= relThr : null;
-    const from6m = addDays(asOf, -183);
-    const cs = b.filter((x) => x[0] >= from6m).map((x) => x[4]);
-    const hi = Math.max(...cs), lo = Math.min(...cs);
-    f.hl = cs.length >= 20 && hi > lo ? (cs[cs.length - 1] - lo) / (hi - lo) : null;
-    const d1 = b.find((x) => x[0] >= ev.start);
-    f.early = d1 ? b[b.length - 1][4] / d1[1] - 1 : null; // 進場前以第 3 日收盤估；進場後改為第 4 日開盤（見 freeze）
-    const v5 = b.slice(-5).reduce((a, x) => a + x[5], 0);
     if (inst) {
       const days = new Set(b.slice(-5).map((x) => x[0]));
-      const net = (nm) => inst.filter((r) => days.has(r.date) && r.name === nm).reduce((a, r) => a + (Number(r.buy) - Number(r.sell)), 0);
-      const tr = net('Investment_Trust');
+      const v5 = b.slice(-5).reduce((a, x) => a + x[5], 0);
+      const tr = inst.filter((r) => days.has(r.date) && r.name === 'Investment_Trust').reduce((a, r) => a + (Number(r.buy) - Number(r.sell)), 0);
       f.t5 = v5 > 0 ? tr / v5 : null;
-      f.f5 = v5 > 0 ? net('Foreign_Investor') / v5 : null;
-      f.tActive = inst.some((r) => days.has(r.date) && r.name === 'Investment_Trust' && (Number(r.buy) || Number(r.sell)));
     }
     if (margin) {
       const bal = Object.fromEntries(margin.map((r) => [r.date, Number(r.MarginPurchaseTodayBalance)]));
-      const cal = M.cal;
-      const si = cal.indexOf(ev.start);
-      const g = (i) => (i >= 0 && i < cal.length ? bal[cal[i]] : undefined);
-      if (si >= 6) {
-        const b6 = g(si - 6), b1 = g(si - 1), bp = bal[asOf];
-        f.preMg = b6 > 0 && b1 != null ? b1 / b6 - 1 : null;
-        f.disMg = b1 > 0 && bp != null ? bp / b1 - 1 : null;
-      }
+      const si = M.cal.indexOf(ev.start);
+      const b1 = si >= 1 ? bal[M.cal[si - 1]] : undefined, bp = bal[asOf];
+      f.disMg = b1 > 0 && bp != null ? bp / b1 - 1 : null;
     }
   }
-  const idxSt = M.st[ev.market === 'TWSE' ? 'TAIEX' : 'TPEx'][asOf];
-  f.up20 = idxSt?.up ?? null;
-  f.rs = rs ?? null;
-  for (const k of ['val20', 'rel', 'hl', 'early', 't5', 'f5', 'preMg', 'disMg']) if (f[k] != null) f[k] = k === 'val20' ? Math.round(f[k]) : r4(f[k]);
+  f.up20 = M.st[ev.market === 'TWSE' ? 'TAIEX' : 'TPEx'][asOf]?.up ?? null;
+  for (const k of ['rel', 't5', 'disMg']) if (f[k] != null) f[k] = r4(f[k]);
+  if (f.val20 != null) f.val20 = Math.round(f.val20);
   return f;
 }
 
@@ -210,7 +196,8 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
   const [mainSnap, simSnap, histSnap] = await Promise.all([getDoc(MAIN_REF()), getDoc(SIM_REF()), getDoc(HIST_REF())]);
   const parse = (s) => (s.exists() && s.data()?.schema === SCHEMA ? JSON.parse(s.data().json || 'null') : null);
   const prevMain = parse(mainSnap);
-  let sim = parse(simSnap);
+  let sims = simSnap.exists() && simSnap.data()?.schema === SIM_SCHEMA ? JSON.parse(simSnap.data().json || 'null') : null;
+  sims = sims || {};
   const hist = parse(histSnap) || { events: SEED.events.map((e) => ({ ...e })), relHist: SEED.relHist.slice() };
 
   // 1. 大盤與交易日曆
@@ -250,7 +237,7 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
     histMap[id].round = merged[id].round;
   }
   // 名單已下架但仍在追蹤期（出關後 25 個交易日內、或仍有模擬持股）者保留
-  const keepCodes = new Set((sim?.positions || []).map((p) => p.id));
+  const keepCodes = new Set(Object.values(sims).flatMap((x) => (x?.positions || []).map((p) => p.id)));
   for (const e of Object.values(prevEvents)) {
     if (merged[e.id]) continue;
     const afterEnd = M.cal.filter((d) => d > e.end).length;
@@ -265,12 +252,6 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
   const relThr = median(hist.relHist.map((x) => x[1]));
 
   // 4. 逐事件更新
-  let rsCache = {};
-  const getRs = async (code) => {
-    if (code in rsCache) return rsCache[code];
-    try { const s = await getDoc(doc(db, 'ibdRsRatings', code)); rsCache[code] = s.exists() ? s.data().ibdRsRating ?? null : null; } catch { rsCache[code] = null; }
-    return rsCache[code];
-  };
   let quotaHit = false;
   for (const e of events) {
     const status = asOf < e.start ? 'upcoming' : asOf <= e.end ? 'active' : 'released';
@@ -306,15 +287,14 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
           margin = await finmind('TaiwanStockMarginPurchaseShortSale', e.code, addDays(e.start, -20));
         } catch (err) { if (err.quota) quotaHit = true; onLog(`[disposition] ${e.code} 籌碼失敗：${err.message}`); }
       }
-      const f = computeFactors(e, bars, inst, margin, M, fAsOf, relThr, await getRs(e.code));
+      const f = computeFactors(e, bars, inst, margin, M, fAsOf, relThr);
       if (decisionDate && decisionDate <= asOf) {
         f.frozen = true;
-        if (entryDate) { const eb = bars.find((x) => x[0] === entryDate); const d1 = bars.find((x) => x[0] >= e.start); if (eb && d1) f.early = r4(eb[1] / d1[1] - 1); }
         if (!hist.relHist.some((x) => x[2] === e.id) && f.rel != null) hist.relHist.push([decisionDate, f.rel, e.id]);
       }
       e.f = f;
     } else if (status === 'upcoming') {
-      e.f = { up20: M.st[e.market === 'TWSE' ? 'TAIEX' : 'TPEx'][asOf]?.up ?? null, rs: await getRs(e.code), asOf };
+      e.f = { up20: M.st[e.market === 'TWSE' ? 'TAIEX' : 'TPEx'][asOf]?.up ?? null, asOf };
     }
     // 跌幅處置：處置前 10 個交易日內的注意公告只有跌幅類（研究：注意公告內容含「跌」且不含「漲」）；
     // 還沒累積到注意紀錄時，改用處置前 6 日報酬 < 0 判斷（研究資料中可抓到 324／326 筆，另多抓 179 筆）
@@ -356,8 +336,8 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
         e.track[k] = { d, px: b[1], ret: px ? r4(px / b[1] - 1 - (e.exitPx ? COST_RT : COST_RT / 2)) : null, done: !!e.exitPx };
       }
       if (e.exitPx && !hist.done.some((x) => x.id === e.id)) {
-        hist.done.push({ id: e.id, code: e.code, name: e.name, start: e.start, exit: exitDate, round: e.round, decline: !!e.decline, score: e.score,
-          flags: { s1: e.flags.s1, s1b: e.flags.s1b, s2: e.flags.s2, s3: e.flags.s3, A: e.flags.A, w: e.flags.w },
+        hist.done.push({ id: e.id, code: e.code, name: e.name, start: e.start, exit: exitDate, round: e.round, decline: !!e.decline, nBoost: e.nBoost,
+          flags: e.flags,
           track: Object.fromEntries(Object.entries(e.track).map(([k, v]) => [k, v.lock ? null : v.ret])) });
       }
     }
@@ -374,8 +354,9 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
     .map((e) => ({ id: e.id, planEntry: e.planEntry, planExit: e.planExit }));
   const guide = { asOf, nextDay, buys: buys.map((e) => e.id), sells: sells.map((e) => e.id), upcoming };
 
-  // 6. 策略 A 自動模擬
-  sim = runSim(sim, events, M, asOf, buys, onLog);
+  // 6. 四個策略的自動模擬
+  for (const st of STRATEGIES) sims[st.key] = runSim(sims[st.key], events, M, asOf, buys, onLog, st);
+  const sim = sims;
 
   for (const e of events) delete e.barsFull;
   const main = {
@@ -389,7 +370,7 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
   if (!dryRun) {
     const ts = Date.now();
     await setDoc(MAIN_REF(), { schema: SCHEMA, json: JSON.stringify(main), asOf, updatedAt: ts });
-    await setDoc(SIM_REF(), { schema: SCHEMA, json: JSON.stringify(sim), asOf, updatedAt: ts });
+    await setDoc(SIM_REF(), { schema: SIM_SCHEMA, json: JSON.stringify(sim), asOf, updatedAt: ts });
     await setDoc(HIST_REF(), { schema: SCHEMA, json: JSON.stringify(hist), asOf, updatedAt: ts });
   }
   return { asOf, events: events.length, buys: buys.length, sells: sells.length, relThr, bytes, out, finmindCount, quotaHit };
@@ -398,34 +379,35 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
 const ENTRY_IDX = 3; // 第 4 個交易日（0 起算）
 
 /**
- * 策略 A 自動模擬：逐交易日處理 開盤出場 → 開盤進場（前一晚的待買清單）→ 收盤評價。
- * 與研究的資金模擬同規則：每檔 權益×w÷K，總部位 ≤ 權益×CAP，單檔 ≤ 20 日均成交值 5%，成本進出各半。
+ * 自動模擬（每個策略一個帳戶）：逐交易日處理 開盤出場 → 開盤進場（前一晚的待買清單）→ 收盤評價。
+ * 與研究的資金模擬同規則：每檔 權益×w÷K，總部位 ≤ 權益×cap，單檔 ≤ 20 日均成交值 5%，成本進出各半；
+ * cap > 1 時借款利息按 (cap−1)/cap × 年息 × 持有日曆天 計入出場成本。
  */
-function runSim(sim, events, M, asOf, buys, onLog) {
+function runSim(sim, events, M, asOf, buys, onLog, st) {
+  const cap = st.cap, wKey = `w_${st.key}`;
   if (!sim) {
-    sim = { schema: SCHEMA, startDate: asOf, startEquity: SIM_START_EQUITY, equity: SIM_START_EQUITY, positions: [], closed: [], curve: [[asOf, SIM_START_EQUITY]], pending: null, lastProcessed: asOf,
-      bench: { TAIEX: M.st.TAIEX[asOf]?.c, TPEx: M.st.TPEx[asOf]?.c }, params: { K: SIM_K, cap: SIM_CAP, liq: SIM_LIQ, cost: COST_RT } };
-    onLog(`[disposition] 策略 A 模擬從 ${asOf} 開始，起始資金 ${SIM_START_EQUITY.toLocaleString()}`);
+    sim = { startDate: asOf, startEquity: SIM_START_EQUITY, equity: SIM_START_EQUITY, positions: [], closed: [], curve: [[asOf, SIM_START_EQUITY]], pending: null, lastProcessed: asOf,
+      bench: { TAIEX: M.st.TAIEX[asOf]?.c, TPEx: M.st.TPEx[asOf]?.c }, params: { K: SIM_K, cap, mode: st.mode, liq: SIM_LIQ, cost: COST_RT, borrow: cap > 1 ? BORROW_RATE : 0 } };
+    onLog(`[disposition] ${st.label} 模擬從 ${asOf} 開始，起始資金 ${SIM_START_EQUITY.toLocaleString()}`);
   }
   const byId = Object.fromEntries(events.map((e) => [e.id, e]));
   const barOf = (id, d) => { const e = byId[id]; return e?.barsFull?.find((x) => x[0] === d) || e?.bars?.find((x) => x[0] === d) || null; };
+  const interest = (p, D) => (cap > 1 ? p.alloc0 * ((cap - 1) / cap) * BORROW_RATE * ((new Date(D) - new Date(p.entryDate)) / 86400000) / 365 : 0);
   const days = M.cal.filter((d) => d > sim.lastProcessed && d <= asOf);
   for (const D of days) {
     let pnl = 0;
-    // 開盤出場：事件出關日
     const keep = [];
     for (const p of sim.positions) {
       const e = byId[p.id];
       const b = barOf(p.id, D);
       if (e && e.exitDate === D && b) {
-        const px = b[1];
-        pnl += p.alloc * (px / p.last - 1) - p.alloc * COST_RT / 2;
+        const px = b[1], it = interest(p, D);
+        pnl += p.alloc * (px / p.last - 1) - p.alloc * COST_RT / 2 - it;
         sim.closed.push({ id: p.id, code: p.code, name: p.name, w: p.w, entryDate: p.entryDate, entryPx: p.entryPx, exitDate: D, exitPx: px, alloc0: p.alloc0,
-          ret: r4(px / p.entryPx - 1 - COST_RT), pnl: Math.round(p.alloc0 * (px / p.entryPx - 1) - p.alloc0 * COST_RT) });
+          ret: r4(px / p.entryPx - 1 - COST_RT - it / p.alloc0), pnl: Math.round(p.alloc0 * (px / p.entryPx - 1) - p.alloc0 * COST_RT - it) });
       } else keep.push(p);
     }
     sim.positions = keep;
-    // 開盤進場：前一晚的待買清單，只在其後第一個交易日執行
     if (sim.pending && sim.pending.asOf < D) {
       const eqNow = sim.equity + pnl;
       for (const c of sim.pending.buys) {
@@ -436,28 +418,26 @@ function runSim(sim, events, M, asOf, buys, onLog) {
         const e = byId[c.id];
         if (e?.lockUp) continue;
         const used = sim.positions.reduce((a, q) => a + q.alloc, 0);
-        const alloc = Math.min((eqNow * c.w) / SIM_K, SIM_LIQ * (c.val20 || 0), Math.max(0, SIM_CAP * eqNow - used));
+        const alloc = Math.min((eqNow * c.w) / SIM_K, SIM_LIQ * (c.val20 || 0), Math.max(0, cap * eqNow - used));
         if (alloc <= 0) continue;
         pnl -= alloc * COST_RT / 2;
         sim.positions.push({ id: c.id, code: c.code, name: c.name, w: c.w, entryDate: D, entryPx: b[1], alloc, alloc0: Math.round(alloc), last: b[1], exitPlan: e?.planExit || null });
       }
       sim.pending = null;
     }
-    // 收盤評價
     for (const p of sim.positions) {
       const b = barOf(p.id, D);
       if (!b) continue;
-      const d = p.alloc * (b[4] / p.last - 1);
-      pnl += d; p.alloc *= b[4] / p.last; p.last = b[4];
+      pnl += p.alloc * (b[4] / p.last - 1); p.alloc *= b[4] / p.last; p.last = b[4];
     }
     sim.equity += pnl;
     sim.curve.push([D, Math.round(sim.equity)]);
     sim.lastProcessed = D;
   }
-  // 今晚的待買清單（明天開盤執行）：策略 A 合格者，加碼者優先，其次第二次處置、相對成交值高者
+  // 今晚的待買清單（明天開盤執行）：合格者，部位倍數高者優先，其次相對成交值高者
   if (!sim.pending || sim.pending.asOf < asOf) {
-    const cand = buys.filter((e) => e.flags?.A).sort((a, b) => (b.flags.w - a.flags.w) || (b.round - a.round) || ((b.f?.rel || 0) - (a.f?.rel || 0)));
-    sim.pending = { asOf, buys: cand.map((e) => ({ id: e.id, code: e.code, name: e.name, w: e.flags.w, val20: e.f?.val20 || 0 })) };
+    const cand = buys.filter((e) => e.flags?.[st.key]).sort((a, b) => (b.flags[wKey] - a.flags[wKey]) || ((b.f?.rel || 0) - (a.f?.rel || 0)));
+    sim.pending = { asOf, buys: cand.map((e) => ({ id: e.id, code: e.code, name: e.name, w: e.flags[wKey], val20: e.f?.val20 || 0 })) };
   }
   for (const p of sim.positions) { p.exitPlan = byId[p.id]?.planExit || p.exitPlan; p.alloc = Math.round(p.alloc); }
   sim.bench.now = { d: asOf, TAIEX: M.st.TAIEX[asOf]?.c, TPEx: M.st.TPEx[asOf]?.c };

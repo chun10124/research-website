@@ -1,75 +1,69 @@
 /**
  * 處置股交易：策略、因子定義與回測摘要（每日同步與頁面共用）。
- * 規則來源：output/20261130_處置股事件研究報告_v6.pdf（第 11、12 節）。
+ * 規則來源：output/disposition_report_v7（排除跌幅處置）與 temp_scripts/20261130_disp_margin_overweight_tmp.py。
  */
 
 // 處置期間做多一趟成本：手續費 0.1425%×6 折×2、證交稅 0.3%、滑價單邊 0.3%×2
 export const COST_RT = 2 * 0.001425 * 0.6 + 0.003 + 0.006;
+export const BORROW_RATE = 0.065; // 借款年息（部位上限 > 1 倍時）
 export const SIM_START_EQUITY = 10_000_000;
-export const SIM_K = 5;          // 策略 A：同時最多 5 檔
-export const SIM_CAP = 1.0;      // 總部位上限（不借錢）
+export const SIM_K = 5;          // 同時最多 5 檔
 export const SIM_LIQ = 0.05;     // 單檔不超過 20 日均成交值 5%
 export const REL_WINDOW = 250;   // 相對成交值門檻：過去 250 個交易日處置事件中位數
-export const ENTRY_DAY = 4;      // 處置第 4 個交易日開盤買進
+export const MG_LO = -0.20;      // 融資減少 5–20%
+export const MG_HI = -0.05;
 
-/** 9 項因子（多因子組合第二版）。key 對應 event.conds */
+/** 策略用到的 5 個條件。前 2 個是進場條件，後 3 個是加碼條件 */
 export const CONDS = [
-  { key: 'round2', label: '第二次處置', short: '二次', desc: '最近 30 個營業日內第二次以上遭處置' },
-  { key: 'relHigh', label: '相對成交值高', short: '量大', desc: '20 日均成交值占全市場比例 ≥ 過去一年處置股中位數' },
-  { key: 'tActive', label: '投信有交易', short: '投信', desc: '進場前 5 日投信有買賣' },
-  { key: 'fBuy', label: '外資 5 日買超', short: '外資', desc: '進場前 5 日外資淨買超 > 0' },
-  { key: 'hlOk', label: 'HL ≤ 0.95', short: 'HL', desc: '近半年區間位置未貼近高點' },
-  { key: 'earlyFlat', label: '處置首 3 日未漲', short: '首3日', desc: '處置第 1 日開盤至進場前未上漲（進場前以第 3 日收盤估）' },
-  { key: 'preMgFlat', label: '處置前融資未增', short: '融資前', desc: '處置前 5 日融資餘額未增加' },
-  { key: 'disMgDown', label: '處置期間融資減少', short: '融資減', desc: '處置第 1 日至進場前融資餘額減少' },
-  { key: 'up20', label: '大盤站上月線', short: '月線', desc: '所屬指數前一日收盤在 20 日均線之上' },
+  { key: 'relHigh', label: '相對成交值高', short: '量大', role: 'entry', desc: '20 日均成交值占全市場比例 ≥ 過去一年處置股中位數' },
+  { key: 'up20', label: '大盤站上月線', short: '月線', role: 'entry', desc: '所屬指數（上市看加權、上櫃看櫃買）前一日收盤在 20 日均線之上' },
+  { key: 'round2', label: '第二次處置', short: '二次', role: 'boost', desc: '最近 30 個營業日內第二次以上遭處置' },
+  { key: 'trustBuy', label: '投信買超', short: '投信', role: 'boost', desc: '進場前 5 個交易日投信淨買超 > 0' },
+  { key: 'mgDown', label: '融資減少 5–20%', short: '融資減', role: 'boost', desc: '處置前一日至進場前一日，融資餘額減少 5%～20%' },
 ];
 
-/** 策略（頁面選單）。match(event) 用 event.flags */
+/**
+ * 四個策略：選股相同（相對成交值高＋大盤站上月線，排除跌幅處置），差在加碼方式與部位上限。
+ * mode：any＝符合任一加碼條件部位 2 倍；tier＝符合 1 項 2 倍、2 項以上 3 倍。
+ */
 export const STRATEGIES = [
-  { key: 'A', label: '策略 A（建議）', rule: '相對成交值高＋大盤站上 20 日均線；第二次處置或投信買超者部位 2 倍並優先；最多 5 檔、不借錢',
-    bt: 'IS 年化 +69%／回檔 −21%，OOS +173%／−21%，實際成交勝率 65–68%，10/7 後 −7%' },
-  { key: 's3', label: '策略三（新版）', rule: '相對成交值高；最多 5 檔、等權',
-    bt: 'IS 年化 +67%／−19%，OOS +161%／−40%，勝率 63–64%' },
-  { key: 's2', label: '策略二', rule: '只做第二次處置；最多 10 檔',
-    bt: '每筆 IS +4.8%、OOS +5.5%，勝率 61–65%' },
-  { key: 's1b', label: '策略一之一', rule: '進場前 5 日投信淨買超 > 0',
-    bt: '每筆 IS +6.1%、OOS +6.3%，訊號少' },
-  { key: 's1', label: '策略一（全部）', rule: '所有普通股處置事件；最多 10 檔',
-    bt: 'IS 年化 +51%／−17%，OOS +108%／−32%，勝率 56–57%' },
+  { key: 'S1', label: '策略 1', mode: 'any', cap: 1.0, short: '加碼 2 倍・不借錢',
+    rule: '第二次處置、投信買超、融資減少 5–20%，任一符合部位 2 倍並優先；總部位不超過 1 倍',
+    bt: { is: '+69%／−25%', oos: '+169%／−21%', win: '65%／67%', n1: '+27%', n2: '−7%' } },
+  { key: 'S2', label: '策略 2', mode: 'any', cap: 1.5, short: '加碼 2 倍・1.5 倍槓桿',
+    rule: '加碼方式同策略 1；總部位最多 1.5 倍（借款按年息 6.5% 計）',
+    bt: { is: '+68%／−26%', oos: '+241%／−23%', win: '65%／69%', n1: '+34%', n2: '−8%' } },
+  { key: 'S3', label: '策略 3', mode: 'tier', cap: 1.0, short: '分級加碼・不借錢',
+    rule: '三個加碼條件符合 1 項部位 2 倍、2 項以上 3 倍並優先；總部位不超過 1 倍',
+    bt: { is: '+69%／−25%', oos: '+180%／−19%', win: '66%／68%', n1: '+20%', n2: '−7%' } },
+  { key: 'S4', label: '策略 4', mode: 'tier', cap: 1.5, short: '分級加碼・1.5 倍槓桿',
+    rule: '加碼方式同策略 3；總部位最多 1.5 倍（借款按年息 6.5% 計）',
+    bt: { is: '+69%／−24%', oos: '+248%／−25%', win: '65%／69%', n1: '+30%', n2: '−10%' } },
 ];
 
-export const RULE_TEXT = '處置第 4 個交易日開盤買進，出關日（處置最後一日的下一個交易日）開盤賣出。開盤一字漲停不買。跌幅造成的處置不列入任何策略。';
+export const RULE_TEXT = '共同規則：只買相對成交值高的處置股；所屬大盤在 20 日均線下不開新倉；處置第 4 個交易日開盤買、出關日開盤賣；同時最多 5 檔；跌幅造成的處置不列入。';
 
 /** 進場日追蹤：處置開始前 3/2/1 個交易日、處置第 1–5 日開盤，出場一律出關日開盤 */
 export const TRACK_KEYS = [-3, -2, -1, 1, 2, 3, 4, 5];
 export const trackLabel = (k) => (k < 0 ? `處置前 ${-k} 日` : `處置第 ${k} 日`);
 
+/** 依策略算部位倍數 */
+export const weightOf = (mode, nBoost) => (nBoost <= 0 ? 1 : mode === 'tier' ? (nBoost >= 2 ? 3 : 2) : 2);
+
 /** 由因子算出條件與策略旗標。decline（跌幅造成的處置）不列入任何策略，但照樣追蹤 */
 export function evaluate(f, round, decline = false) {
   const conds = {
-    round2: round === 2,
     relHigh: f.relHigh === true,
-    tActive: f.tActive === true,
-    fBuy: f.f5 != null && f.f5 > 0,
-    hlOk: f.hl != null && f.hl <= 0.95,
-    earlyFlat: f.early != null && f.early <= 0,
-    preMgFlat: f.preMg != null && f.preMg <= 0,
-    disMgDown: f.disMg != null && f.disMg < 0,
     up20: f.up20 === true,
+    round2: round === 2,
+    trustBuy: f.t5 != null && f.t5 > 0,
+    mgDown: f.disMg != null && f.disMg <= MG_HI && f.disMg >= MG_LO,
   };
-  const score = Object.values(conds).filter(Boolean).length;
-  const trustBuy = f.t5 != null && f.t5 > 0;
-  const ok = !decline;
-  const flags = {
-    s1: ok,
-    s1b: ok && trustBuy,
-    s2: ok && round === 2,
-    s3: ok && conds.relHigh,
-    A: ok && conds.relHigh && conds.up20,
-  };
-  flags.w = flags.A && (round === 2 || trustBuy) ? 2 : 1;
-  return { conds, score, flags };
+  const nBoost = (conds.round2 ? 1 : 0) + (conds.trustBuy ? 1 : 0) + (conds.mgDown ? 1 : 0);
+  const pick = !decline && conds.relHigh && conds.up20;
+  const flags = { pick };
+  for (const s of STRATEGIES) { flags[s.key] = pick; flags[`w_${s.key}`] = pick ? weightOf(s.mode, nBoost) : 0; }
+  return { conds, nBoost, flags };
 }
 
 export const taipeiToday = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Taipei' });
