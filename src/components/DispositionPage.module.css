@@ -80,3 +80,6 @@
 details > summary { cursor: pointer; color: var(--app-text-soft); font-size: 13px; }
 
 .segSub { display: block; font-size: 11px; color: var(--app-text-soft); font-weight: 400; }
+.sortTh { cursor: pointer; user-select: none; }
+.sortTh:hover { color: var(--app-text); }
+.valTxt { margin-right: 4px; font-variant-numeric: tabular-nums; }

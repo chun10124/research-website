@@ -119,10 +119,13 @@ function EqChart({ data, color }) {
   );
 }
 
-function CondCell({ e, k }) {
-  if (e.status === 'upcoming' && k !== 'round2' && k !== 'up20') return <td className={`${s.c} ${s.soft}`}>—</td>;
-  const v = e.conds?.[k];
-  return <td className={s.c}><span className={v ? s.yes : s.no}>{v ? '✓' : '✗'}</span></td>;
+function SortTh({ k, cur, set, cls: c = '', title, children }) {
+  return <th className={`${c} ${s.sortTh}`} title={title} onClick={() => set(k)}>{children}{cur === k ? ' ▾' : ''}</th>;
+}
+
+function ValCell({ show, ok, txt, center }) {
+  if (!show) return <td className={`${center ? s.c : s.num} ${s.soft}`}>—</td>;
+  return <td className={center ? s.c : s.num}>{txt != null && <span className={s.valTxt}>{txt}</span>}<span className={ok ? s.yes : s.no}>{ok ? '✓' : '✗'}</span></td>;
 }
 
 /** 進場日比較：每個進場日的筆數、勝率、平均、中位數 */
@@ -298,26 +301,27 @@ export default function DispositionPage() {
 
       {/* 追蹤表 */}
       <section className={s.card}>
-        <h2 className={s.cardTitle}>處置股追蹤表 <span className={s.sub}>{rows.length} 筆；因子以處置第 3 日收盤為準（尚未到第 3 日者為目前值）</span></h2>
+        <h2 className={s.cardTitle}>處置股追蹤表 <span className={s.sub}>{rows.length} 筆</span></h2>
         <div className={s.filters}>
           <div className={s.seg}>
-            {[['live', '處置中與即將開始'], ['active', '處置中'], ['upcoming', '即將開始'], ['released', '已出關'], ['all', '全部']].map(([k, l]) => <button key={k} type="button" className={statusF === k ? s.on : ''} onClick={() => setStatusF(k)}>{l}</button>)}
+            {[['live', '進行中'], ['released', '已出關'], ['all', '全部']].map(([k, l]) => <button key={k} type="button" className={statusF === k ? s.on : ''} onClick={() => setStatusF(k)}>{l}</button>)}
           </div>
-          <label><input type="checkbox" checked={onlyHit} onChange={(e) => setOnlyHit(e.target.checked)} /> 只顯示符合「{stratInfo.label}」</label>
-          <button type="button" className={showDecl ? s.btnPrimary : s.btn} aria-pressed={showDecl} onClick={() => setShowDecl((v) => !v)}>{showDecl ? '隱藏跌幅處置' : '顯示跌幅處置'}</button>
-          <span className={s.soft}>排序：</span>
-          <div className={s.seg}>
-            {[['boost', '加碼條件數'], ['rel', '相對成交值'], ['entry', '買進日'], ['start', '處置開始']].map(([k, l]) => <button key={k} type="button" className={sortKey === k ? s.on : ''} onClick={() => setSortKey(k)}>{l}</button>)}
-          </div>
+          <label><input type="checkbox" checked={onlyHit} onChange={(e) => setOnlyHit(e.target.checked)} /> 只看符合「{stratInfo.label}」</label>
+          <label><input type="checkbox" checked={showDecl} onChange={(e) => setShowDecl(e.target.checked)} /> 顯示跌幅處置</label>
         </div>
         <div className={s.tableWrap}>
           <table className={s.table}>
             <thead>
               <tr>
-                <th>股票</th><th>次數</th><th>處置期間</th><th>進度</th><th>買進日</th><th>賣出日</th>
-                {CONDS.map((c) => <th key={c.key} className={s.c} title={c.desc}>{c.short}</th>)}
-                <th className={s.num} title="第二次處置、投信買超、融資減少 5–20% 符合幾項">加碼數</th><th className={s.num} title="20 日均成交值占全市場（萬分之）">相對量</th><th className={s.num} title="進場前 5 日投信淨買超占成交量">投信5日</th><th className={s.num} title="處置前一日至進場前一日融資餘額變化">融資變化</th>
-                <th>{stratInfo.label}</th><th className={s.num}>報酬</th><th>模擬</th>
+                <th>股票</th><th>處置期間</th><th>進度</th>
+                <SortTh k="entry" cur={sortKey} set={setSortKey}>買進／賣出</SortTh>
+                <SortTh k="rel" cur={sortKey} set={setSortKey} cls={s.num} title="20 日均成交值占全市場（萬分之），✓ 為高於門檻">量大</SortTh>
+                <th className={s.c} title="所屬指數前一日收盤在 20 日均線之上">月線</th>
+                <th className={s.c} title="最近 30 個營業日內第二次以上遭處置">二次</th>
+                <th className={s.num} title="進場前 5 日投信淨買超占成交量，✓ 為買超">投信</th>
+                <th className={s.num} title="處置前一日至進場前一日融資餘額變化，✓ 為減少 5–20%">融資</th>
+                <SortTh k="boost" cur={sortKey} set={setSortKey} cls={s.num} title="二次、投信、融資三項符合幾項">加碼</SortTh>
+                <th>判斷（{stratInfo.label}）</th><th className={s.num}>報酬</th><th />
               </tr>
             </thead>
             <tbody>
@@ -325,32 +329,30 @@ export default function DispositionPage() {
                 const f = e.f || {};
                 const hit = flagOf(e, strat);
                 const held = paper?.orders?.some((o) => o.eventId === e.id && !o.exitPx);
+                const pre = e.status === 'upcoming';
+                const canBuy = e.entryPossible && (pre || (e.status === 'active' && e.dayIdx < 4));
                 return (
                   <tr key={e.id} className={hit && e.status !== 'released' ? s.rowHit : ''}>
-                    <td title={`${e.market === 'TWSE' ? '上市' : '上櫃'}・${e.reason || ''}`}><b>{e.code}</b> {e.name}</td>
-                    <td>{e.round === 2 ? '第二次' : '第一次'}</td>
+                    <td title={`${e.market === 'TWSE' ? '上市' : '上櫃'}・${e.reason || ''}`}><b>{e.code}</b> {e.name}{e.round === 2 && <span className={s.soft}>・二次</span>}</td>
                     <td>{md(e.start)}～{md(e.end)}</td>
-                    <td>{e.status === 'released' ? '已出關' : e.status === 'upcoming' ? '未開始' : `第 ${e.dayIdx}/${e.nd} 日`}</td>
-                    <td>{e.entryDate ? md(e.entryDate) : <span className={s.soft}>{md(e.planEntry)}</span>}</td>
-                    <td>{e.exitDate ? md(e.exitDate) : <span className={s.soft}>{md(e.planExit)}</span>}</td>
-                    {CONDS.map((c) => <CondCell key={c.key} e={e} k={c.key} />)}
-                    <td className={s.num}><b>{e.status === 'upcoming' ? '—' : e.nBoost}</b></td>
-                    <td className={s.num}>{f.rel != null ? f.rel.toFixed(2) : '—'}</td>
-                    <td className={`${s.num} ${cls(f.t5)}`}>{f.t5 != null ? pct(f.t5) : '—'}</td>
-                    <td className={`${s.num} ${cls(f.disMg)}`}>{f.disMg != null ? pct(f.disMg) : '—'}</td>
-                    <td>{e.status === 'upcoming' ? <span className={s.soft}>待判定</span> : <StratBadges e={e} strat={strat} />}{e.lockUp && <span className={s.badgeWarn}>一字漲停</span>}</td>
-                    <td className={`${s.num} ${cls(e.ret)}`} title={e.entryPx ? `進場 ${e.entryPx}${e.exitPx ? `，出場 ${e.exitPx}` : `，最新 ${e.last?.c}`}（已扣成本）` : ''}>{e.ret != null ? pct(e.ret) : '—'}{e.ret != null && !e.exitPx && <span className={s.soft}>*</span>}</td>
-                    <td>{e.status !== 'released' && e.entryPossible ? <button type="button" className={held ? s.btn : s.btnPrimary} disabled={held || !paper} onClick={() => addOrder(e)}>{held ? '已下單' : '模擬買進'}</button> : null}</td>
+                    <td>{e.status === 'released' ? '已出關' : pre ? '未開始' : `${e.dayIdx}/${e.nd}`}</td>
+                    <td>{e.entryDate ? md(e.entryDate) : <span className={s.soft}>{md(e.planEntry)}</span>}→{e.exitDate ? md(e.exitDate) : <span className={s.soft}>{md(e.planExit)}</span>}</td>
+                    <ValCell show={!pre} ok={e.conds?.relHigh} txt={f.rel != null ? f.rel.toFixed(1) : null} />
+                    <ValCell show ok={e.conds?.up20} center />
+                    <ValCell show ok={e.conds?.round2} center />
+                    <ValCell show={!pre} ok={e.conds?.trustBuy} txt={f.t5 != null ? pct(f.t5) : null} />
+                    <ValCell show={!pre} ok={e.conds?.mgDown} txt={f.disMg != null ? pct(f.disMg) : null} />
+                    <td className={s.num}>{pre ? '—' : e.nBoost}</td>
+                    <td>{pre ? <span className={s.soft}>第 3 日收盤後判定</span> : <StratBadges e={e} strat={strat} />}{e.lockUp && <span className={s.badgeWarn}>一字漲停</span>}</td>
+                    <td className={`${s.num} ${cls(e.ret)}`} title={e.entryPx ? `進場 ${e.entryPx}${e.exitPx ? `，出場 ${e.exitPx}` : `，最新 ${e.last?.c}，尚未出關`}（已扣成本）` : ''}>{e.ret != null ? pct(e.ret) : '—'}</td>
+                    <td>{canBuy ? <button type="button" className={held ? s.btn : s.btnPrimary} disabled={held || !paper} onClick={() => addOrder(e)}>{held ? '已下單' : '模擬買進'}</button> : null}</td>
                   </tr>
                 );
               })}
             </tbody>
           </table>
         </div>
-        <div className={s.legend}>
-          ✓ 符合、✗ 不符合、— 尚無資料。報酬：處置第 4 日開盤進場至出關日開盤（已扣成本約 {(COST_RT * 100).toFixed(2)}%），* 為尚未出關、以最新收盤估。藍底為符合所選策略的處置中股票。<br />
-          {CONDS.map((c) => `${c.short}＝${c.label}`).join('；')}。
-        </div>
+        <div className={s.legend}>✓ 符合條件、✗ 不符合。因子以處置第 3 日收盤為準。報酬為第 4 日開盤買、出關日開盤賣（已扣成本，未出關者以最新收盤估）。點欄位標題可排序。</div>
       </section>
 
       {/* 進場日比較 */}
