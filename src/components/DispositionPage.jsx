@@ -223,7 +223,6 @@ export default function DispositionPage() {
   const buys = (g.buys || []).map((id) => evMap[id]).filter(Boolean);
   const sells = (g.sells || []).map((id) => evMap[id]).filter(Boolean);
   const buyHit = buys.filter((e) => flagOf(e, strat));
-  const sellHit = sells.filter((e) => flagOf(e, strat));
   const upcoming = (g.upcoming || []).map((u) => evMap[u.id]).filter(Boolean).sort((a, b) => a.planEntry.localeCompare(b.planEntry));
   const mk = main.market || {};
   const ps = paper ? paperStats(paper.orders || []) : null;
@@ -279,7 +278,6 @@ export default function DispositionPage() {
             {sells.length ? (
               <ol className={s.list}>{sells.map((e) => <li key={e.id}><b>{e.code} {e.name}</b>　{md(e.entryDate)} 進場價 {e.entryPx ?? '—'}・目前 <span className={cls(e.ret)}>{pct(e.ret)}</span>{flagOf(e, strat) ? '' : <span className={s.soft}>（不屬所選策略）</span>}</li>)}</ol>
             ) : <div className={s.empty}>明天沒有出關的處置股。</div>}
-            {sellHit.length !== sells.length && sells.length > 0 && <div className={s.legend}>持有哪些就賣哪些；清單列出所有明天出關、且已過第 4 日的處置股。</div>}
           </div>
         </div>
         {upcoming.length > 0 && (
