@@ -29,3 +29,6 @@ yarn-error.log*
 # wrangler 本機產物與本機 secret
 .wrangler/
 .dev.vars
+
+# 處置股頁本機預覽用的乾跑資料（DISPOSITION_DRY=1 產生），不進版控
+static/dev/

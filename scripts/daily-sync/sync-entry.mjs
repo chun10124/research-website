@@ -69,6 +69,20 @@ if (MODE === 'futuresChips') {
   process.exit(0);
 }
 
+// ── 處置股交易頁：處置名單、因子、交易引導、策略 A 自動模擬 → ibdRsMeta/disposition* ──
+if (MODE === 'disposition') {
+  const { buildAndStoreDisposition } = await import('../../src/features/Disposition/dispositionStore.js');
+  const dryRun = process.env.DISPOSITION_DRY === '1'; // 本機測試：只算不寫，結果存 DISPOSITION_OUT 指定的檔案
+  console.log('[disposition] 開始…');
+  const r = await buildAndStoreDisposition({ dryRun });
+  if (dryRun && process.env.DISPOSITION_OUT) {
+    const fs = await import('node:fs');
+    fs.writeFileSync(process.env.DISPOSITION_OUT, JSON.stringify(r.out));
+  }
+  console.log(`[disposition] ✅ ${dryRun ? '(DRY 未寫入) ' : ''}資料日 ${r.asOf}，事件 ${r.events} 筆，明日買 ${r.buys}／賣 ${r.sells}，相對成交值門檻 萬分之${r.relThr?.toFixed(2)}，FinMind ${r.finmindCount} 次${r.quotaHit ? '（遇 402，部分籌碼缺）' : ''}；大小 ${JSON.stringify(r.bytes)}`);
+  process.exit(0);
+}
+
 // ── RS 全市場同步（抓全市場價量 + 算 RS 排名，寫入 ibdRsRatings）──
 if (MODE === 'rs') {
   const rsApi = await import('../../src/features/StockAnalysis/api/rsApi.js');

@@ -1,0 +1,428 @@
+/* src/components/DispositionPage.jsx
+ * 處置股交易頁：交易引導、追蹤表（策略篩選＋9 項因子）、策略 A 自動模擬、手動模擬。
+ * 資料：每日同步預算好的 ibdRsMeta/disposition、ibdRsMeta/dispositionSim（公開讀取）。
+ * 手動模擬存 disposition_paper/main（只有擁有者可讀寫）；未登入或規則未發布時改存在這台裝置（localStorage）。
+ */
+import React, { useEffect, useMemo, useState, useCallback } from 'react';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
+import useBaseUrl from '@docusaurus/useBaseUrl';
+import { db } from '../utils/firebaseConfig';
+import { useAuth } from '../utils/useAuth';
+import { CONDS, STRATEGIES, RULE_TEXT, COST_RT, nextWeekday } from '../features/Disposition/dispositionRules';
+import s from './DispositionPage.module.css';
+
+const PAPER_REF = () => doc(db, 'disposition_paper', 'main');
+const LS_KEY = 'dispositionPaper.v1';
+const pct = (v, d = 1) => (v == null || !Number.isFinite(v) ? '—' : `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v * 100).toFixed(d)}%`);
+const money = (v) => (v == null || !Number.isFinite(v) ? '—' : `${v < 0 ? '−' : ''}${Math.abs(Math.round(v)).toLocaleString()}`);
+const cls = (v) => (v == null ? '' : v > 0 ? s.up : v < 0 ? s.down : '');
+const md = (d) => (d ? d.slice(5).replace('-', '/') : '—');
+const STATUS = { upcoming: '即將開始', active: '處置中', released: '已出關' };
+const flagOf = (e, k) => !!e.flags?.[k];
+
+function useCssVar(name, fallback) {
+  const [v, setV] = useState(fallback);
+  useEffect(() => {
+    const read = () => setV(getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback);
+    read();
+    const ob = new MutationObserver(read);
+    ob.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => ob.disconnect();
+  }, [name, fallback]);
+  return v;
+}
+
+/* ── 手動模擬：存取 ─────────────────────────────────────────── */
+function usePaper(user) {
+  const [paper, setPaper] = useState(null);
+  const [where, setWhere] = useState('local'); // 'cloud' | 'local'
+  const [note, setNote] = useState('');
+  useEffect(() => {
+    let alive = true;
+    const local = () => { try { return JSON.parse(localStorage.getItem(LS_KEY) || 'null'); } catch { return null; } };
+    (async () => {
+      const blank = { capital: 10_000_000, perTrade: 2_000_000, orders: [] };
+      if (user) {
+        try {
+          const snap = await getDoc(PAPER_REF());
+          if (!alive) return;
+          setPaper(snap.exists() ? JSON.parse(snap.data().json || 'null') || blank : local() || blank);
+          setWhere('cloud'); setNote('');
+          return;
+        } catch (e) {
+          if (!alive) return;
+          setNote('雲端儲存未開放（Firestore 規則尚未加入 disposition_paper），目前存在這台裝置。');
+        }
+      } else {
+        setNote('未登入：手動模擬存在這台裝置的瀏覽器。登入後可存到雲端。');
+      }
+      setPaper(local() || blank); setWhere('local');
+    })();
+    return () => { alive = false; };
+  }, [user]);
+  const save = useCallback(async (next) => {
+    setPaper(next);
+    try { localStorage.setItem(LS_KEY, JSON.stringify(next)); } catch { /* 空間不足時略過 */ }
+    if (where === 'cloud') {
+      try { await setDoc(PAPER_REF(), { json: JSON.stringify(next), updatedAt: Date.now() }); }
+      catch (e) { setWhere('local'); setNote('雲端寫入失敗，改存在這台裝置：' + (e?.message || e)); }
+    }
+  }, [where]);
+  return { paper, save, where, note };
+}
+
+/** 手動單：用事件日 K 補上成交價（開盤）；已成交的價格存回單子，之後不再依賴日 K */
+function resolveOrders(orders, evMap) {
+  let changed = false;
+  const out = orders.map((o) => {
+    const e = evMap[o.eventId];
+    const bar = (d) => e?.bars?.find((x) => x[0] === d);
+    const n = { ...o };
+    if (!n.entryPx && n.buyDate) { const b = bar(n.buyDate); if (b) { n.entryPx = b[1]; changed = true; } }
+    if (n.entryPx && !n.exitPx && n.sellDate) { const b = bar(n.sellDate); if (b) { n.exitPx = b[1]; changed = true; } }
+    const lb = e?.bars?.[e.bars.length - 1];
+    n.lastPx = lb ? lb[4] : n.lastPx; n.lastDate = lb ? lb[0] : n.lastDate;
+    return n;
+  });
+  return { out, changed };
+}
+
+function paperStats(orders) {
+  const closed = orders.filter((o) => o.entryPx && o.exitPx);
+  const open = orders.filter((o) => o.entryPx && !o.exitPx);
+  const pend = orders.filter((o) => !o.entryPx);
+  const r = (o, px) => px / o.entryPx - 1 - (o.exitPx ? COST_RT : COST_RT / 2);
+  const realized = closed.reduce((a, o) => a + o.amount * r(o, o.exitPx), 0);
+  const unreal = open.reduce((a, o) => a + (o.lastPx ? o.amount * r(o, o.lastPx) : 0), 0);
+  const wins = closed.filter((o) => r(o, o.exitPx) > 0).length;
+  const avg = closed.length ? closed.reduce((a, o) => a + r(o, o.exitPx), 0) / closed.length : null;
+  return { closed, open, pend, realized, unreal, wins, avg, r };
+}
+
+/* ── 小元件 ────────────────────────────────────────────────── */
+function EqChart({ data, color }) {
+  if (!data || data.length < 2) return <div className={s.empty}>模擬剛開始，累積兩個交易日以上才會畫出淨值曲線。</div>;
+  const rows = data.map(([d, v]) => ({ d, v: v / data[0][1] }));
+  return (
+    <div style={{ width: '100%', height: 220 }}>
+      <ResponsiveContainer>
+        <LineChart data={rows} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
+          <CartesianGrid stroke="var(--app-border)" vertical={false} />
+          <XAxis dataKey="d" tickFormatter={md} tick={{ fontSize: 11, fill: 'var(--app-text-soft)' }} minTickGap={24} />
+          <YAxis tickFormatter={(v) => `${((v - 1) * 100).toFixed(0)}%`} tick={{ fontSize: 11, fill: 'var(--app-text-soft)' }} width={44} domain={['auto', 'auto']} />
+          <Tooltip formatter={(v) => pct(v - 1)} labelFormatter={(l) => l} contentStyle={{ background: 'var(--app-surface)', border: '1px solid var(--app-border)', color: 'var(--app-text)' }} />
+          <Line type="monotone" dataKey="v" stroke={color} strokeWidth={2} dot={false} isAnimationActive={false} name="淨值" />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function CondCell({ e, k }) {
+  if (e.status === 'upcoming' && k !== 'round2' && k !== 'up20') return <td className={`${s.c} ${s.soft}`}>—</td>;
+  const v = e.conds?.[k];
+  return <td className={s.c}><span className={v ? s.yes : s.no}>{v ? '✓' : '✗'}</span></td>;
+}
+
+function StratBadges({ e }) {
+  const out = [];
+  if (e.flags?.A) out.push(<span key="A" className={s.badge}>A{e.flags.w > 1 ? '×2' : ''}</span>);
+  if (e.flags?.s3) out.push(<span key="s3" className={s.badge}>三</span>);
+  if (e.flags?.s2) out.push(<span key="s2" className={s.badge}>二</span>);
+  if (e.flags?.s1b) out.push(<span key="s1b" className={s.badge}>投信</span>);
+  return <>{out.length ? out : <span className={s.soft}>只符合策略一</span>}</>;
+}
+
+/* ── 主頁 ──────────────────────────────────────────────────── */
+export default function DispositionPage() {
+  const { user } = useAuth();
+  const [main, setMain] = useState(null);
+  const [sim, setSim] = useState(null);
+  const [err, setErr] = useState('');
+  const [strat, setStrat] = useState('A');
+  const [statusF, setStatusF] = useState('live');
+  const [onlyHit, setOnlyHit] = useState(false);
+  const [sortKey, setSortKey] = useState('score');
+  const accent = useCssVar('--app-accent', '#1f6feb');
+  const devUrl = useBaseUrl('/dev/disposition_dry.json');
+  const { paper, save, where, note } = usePaper(user);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const [a, b] = await Promise.all([getDoc(doc(db, 'ibdRsMeta', 'disposition')), getDoc(doc(db, 'ibdRsMeta', 'dispositionSim'))]);
+        if (!a.exists()) {
+          // 本機開發：每日同步尚未寫入時，讀本機乾跑結果（DISPOSITION_DRY=1 產生，放 static/dev/，不進版控）
+          if (window.location.hostname === 'localhost') {
+            const r = await fetch(devUrl).catch(() => null);
+            if (r?.ok) { const j = await r.json(); setMain(j.main); setSim(j.sim); return; }
+          }
+          setErr('尚無資料：每日同步（21:37 場之後）第一次執行後才會出現。');
+          return;
+        }
+        setMain(JSON.parse(a.data().json));
+        if (b.exists()) setSim(JSON.parse(b.data().json));
+      } catch (e) { setErr('讀取失敗：' + (e?.message || e)); }
+    })();
+  }, []);
+
+  const evMap = useMemo(() => Object.fromEntries((main?.events || []).map((e) => [e.id, e])), [main]);
+
+  // 手動單補成交價
+  useEffect(() => {
+    if (!paper || !main) return;
+    const { out, changed } = resolveOrders(paper.orders || [], evMap);
+    if (changed) save({ ...paper, orders: out });
+  }, [paper, main, evMap, save]);
+
+  const stratInfo = STRATEGIES.find((x) => x.key === strat);
+  const rows = useMemo(() => {
+    let r = main?.events || [];
+    if (statusF === 'live') r = r.filter((e) => e.status !== 'released');
+    else if (statusF !== 'all') r = r.filter((e) => e.status === statusF);
+    if (onlyHit) r = r.filter((e) => flagOf(e, strat));
+    const key = {
+      score: (a, b) => (b.score - a.score) || ((b.f?.rel || 0) - (a.f?.rel || 0)),
+      start: (a, b) => b.start.localeCompare(a.start),
+      entry: (a, b) => (a.entryDate || a.planEntry).localeCompare(b.entryDate || b.planEntry),
+      rel: (a, b) => (b.f?.rel || 0) - (a.f?.rel || 0),
+    }[sortKey];
+    return [...r].sort(key);
+  }, [main, statusF, onlyHit, strat, sortKey]);
+
+  const addOrder = (e) => {
+    if (!paper) return;
+    if ((paper.orders || []).some((o) => o.eventId === e.id && !o.exitPx)) return;
+    const o = { id: `${e.id}_${Date.now()}`, eventId: e.id, code: e.code, name: e.name, buyDate: e.entryDate || e.planEntry, sellDate: e.exitDate || e.planExit, amount: paper.perTrade, createdAt: Date.now() };
+    const { out } = resolveOrders([...(paper.orders || []), o], evMap);
+    save({ ...paper, orders: out });
+  };
+  const updOrder = (id, patch) => save({ ...paper, orders: paper.orders.map((o) => (o.id === id ? { ...o, ...patch } : o)) });
+  const delOrder = (id) => save({ ...paper, orders: paper.orders.filter((o) => o.id !== id) });
+
+  if (err) return <div className={s.root}><h1 className={s.title}>處置股</h1><div className={s.notice}>{err}</div></div>;
+  if (!main) return <div className={s.root}><h1 className={s.title}>處置股</h1><div className={s.empty}>載入中…</div></div>;
+
+  const g = main.guide || {};
+  const buys = (g.buys || []).map((id) => evMap[id]).filter(Boolean);
+  const sells = (g.sells || []).map((id) => evMap[id]).filter(Boolean);
+  const buyHit = buys.filter((e) => flagOf(e, strat));
+  const sellHit = sells.filter((e) => flagOf(e, strat));
+  const upcoming = (g.upcoming || []).map((u) => evMap[u.id]).filter(Boolean).sort((a, b) => a.planEntry.localeCompare(b.planEntry));
+  const mk = main.market || {};
+  const ps = paper ? paperStats(paper.orders || []) : null;
+
+  // 自動模擬統計
+  const simStats = (() => {
+    if (!sim) return null;
+    const c = sim.curve || [];
+    let peak = -Infinity, mdd = 0;
+    for (const [, v] of c) { peak = Math.max(peak, v); mdd = Math.min(mdd, v / peak - 1); }
+    const cl = sim.closed || [];
+    const wins = cl.filter((t) => t.ret > 0).length;
+    const tw = sim.bench?.TAIEX && sim.bench?.now?.TAIEX ? sim.bench.now.TAIEX / sim.bench.TAIEX - 1 : null;
+    const tp = sim.bench?.TPEx && sim.bench?.now?.TPEx ? sim.bench.now.TPEx / sim.bench.TPEx - 1 : null;
+    return { ret: sim.equity / sim.startEquity - 1, mdd, n: cl.length, win: cl.length ? wins / cl.length : null, avg: cl.length ? cl.reduce((a, t) => a + t.ret, 0) / cl.length : null, tw, tp };
+  })();
+
+  return (
+    <div className={s.root}>
+      <div className={s.head}>
+        <h1 className={s.title}>處置股</h1>
+        <span className={s.meta}>資料日 {main.asOf}（收盤後約 21:40 更新）・{RULE_TEXT}</span>
+      </div>
+      <div className={s.chips}>
+        {['TAIEX', 'TPEx'].map((k) => {
+          const m = mk[k];
+          if (!m) return null;
+          return <span key={k} className={m.up ? s.chipUp : s.chipDown}>{k === 'TAIEX' ? '加權' : '櫃買'} {m.c?.toLocaleString()}　{m.up ? '站上' : '低於'} 20 日線 {Math.round(m.ma20).toLocaleString()}</span>;
+        })}
+        <span className={s.chip}>相對成交值門檻：全市場萬分之 {main.relThr?.toFixed(2)}（過去一年 {main.relN} 筆處置事件中位數）</span>
+      </div>
+
+      <div className={s.seg} role="tablist" aria-label="選擇策略">
+        {STRATEGIES.map((x) => <button key={x.key} type="button" className={strat === x.key ? s.on : ''} onClick={() => setStrat(x.key)}>{x.label}</button>)}
+      </div>
+      <p className={s.rule}><b>{stratInfo.label}：</b>{stratInfo.rule}。<span className={s.soft}>回測：{stratInfo.bt}</span></p>
+      {strat === 'A' && !(mk.TAIEX?.up || mk.TPEx?.up) && <div className={s.notice}>目前加權與櫃買都低於 20 日均線，策略 A 暫停開新倉（已持有的照原規則出關賣出）。</div>}
+
+      {/* 交易引導 */}
+      <section className={s.card}>
+        <h2 className={s.cardTitle}>交易引導 <span className={s.sub}>下一個交易日（預估 {g.nextDay}，遇假日順延）開盤</span></h2>
+        <div className={s.grid2}>
+          <div className={s.guideBox}>
+            <div className={`${s.guideHead} ${s.buy}`}>買進（處置第 4 日）・{stratInfo.label}</div>
+            {buyHit.length ? (
+              <ol className={s.list}>{buyHit.map((e) => <li key={e.id}><b>{e.code} {e.name}</b>　{e.round === 2 ? '第二次處置' : '第一次'}・符合 {e.score}/9{strat === 'A' && e.flags.w > 1 ? '・部位 2 倍' : ''}　<span className={s.soft}>預計 {md(e.planExit)} 開盤賣</span></li>)}</ol>
+            ) : <div className={s.empty}>無。{buys.length ? `共 ${buys.length} 檔明天進入第 4 日，但不符合所選策略。` : '明天沒有進入處置第 4 日的股票。'}</div>}
+          </div>
+          <div className={s.guideBox}>
+            <div className={`${s.guideHead} ${s.sell}`}>賣出（出關日）</div>
+            {sells.length ? (
+              <ol className={s.list}>{sells.map((e) => <li key={e.id}><b>{e.code} {e.name}</b>　{md(e.entryDate)} 進場價 {e.entryPx ?? '—'}・目前 <span className={cls(e.ret)}>{pct(e.ret)}</span>{flagOf(e, strat) ? '' : <span className={s.soft}>（不屬所選策略）</span>}</li>)}</ol>
+            ) : <div className={s.empty}>明天沒有出關的處置股。</div>}
+            {sellHit.length !== sells.length && sells.length > 0 && <div className={s.legend}>持有哪些就賣哪些；清單列出所有明天出關、且已過第 4 日的處置股。</div>}
+          </div>
+        </div>
+        {upcoming.length > 0 && (
+          <details style={{ marginTop: 10 }}>
+            <summary>接下來的預計買進日（{upcoming.length} 檔，第 3 日收盤後才確定是否符合策略三、A）</summary>
+            <div className={s.tableWrap}>
+              <table className={s.table}>
+                <thead><tr><th>預計買進</th><th>預計賣出</th><th>股票</th><th>次數</th><th>目前進度</th><th>目前符合</th></tr></thead>
+                <tbody>{upcoming.map((e) => <tr key={e.id}><td>{md(e.planEntry)}</td><td>{md(e.planExit)}</td><td>{e.code} {e.name}</td><td>{e.round === 2 ? '第二次' : '第一次'}</td><td>{e.status === 'upcoming' ? '尚未開始' : `第 ${e.dayIdx}/${e.nd} 日`}</td><td><StratBadges e={e} /></td></tr>)}</tbody>
+              </table>
+            </div>
+          </details>
+        )}
+      </section>
+
+      {/* 追蹤表 */}
+      <section className={s.card}>
+        <h2 className={s.cardTitle}>處置股追蹤表 <span className={s.sub}>{rows.length} 筆；因子以處置第 3 日收盤為準（尚未到第 3 日者為目前值）</span></h2>
+        <div className={s.filters}>
+          <div className={s.seg}>
+            {[['live', '處置中與即將開始'], ['active', '處置中'], ['upcoming', '即將開始'], ['released', '已出關'], ['all', '全部']].map(([k, l]) => <button key={k} type="button" className={statusF === k ? s.on : ''} onClick={() => setStatusF(k)}>{l}</button>)}
+          </div>
+          <label><input type="checkbox" checked={onlyHit} onChange={(e) => setOnlyHit(e.target.checked)} /> 只顯示符合「{stratInfo.label}」</label>
+          <span className={s.soft}>排序：</span>
+          <div className={s.seg}>
+            {[['score', '符合因子數'], ['rel', '相對成交值'], ['entry', '買進日'], ['start', '處置開始']].map(([k, l]) => <button key={k} type="button" className={sortKey === k ? s.on : ''} onClick={() => setSortKey(k)}>{l}</button>)}
+          </div>
+        </div>
+        <div className={s.tableWrap}>
+          <table className={s.table}>
+            <thead>
+              <tr>
+                <th>股票</th><th>次數</th><th>處置期間</th><th>進度</th><th>買進日</th><th>賣出日</th>
+                {CONDS.map((c) => <th key={c.key} className={s.c} title={c.desc}>{c.short}</th>)}
+                <th className={s.num}>符合</th><th className={s.num} title="20 日均成交值占全市場（萬分之）">相對量</th><th className={s.num} title="進場前 5 日投信淨買超占成交量">投信5日</th><th className={s.num}>RS</th><th className={s.num}>HL</th>
+                <th>策略</th><th className={s.num}>報酬</th><th>模擬</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((e) => {
+                const f = e.f || {};
+                const hit = flagOf(e, strat);
+                const held = paper?.orders?.some((o) => o.eventId === e.id && !o.exitPx);
+                return (
+                  <tr key={e.id} className={hit && e.status !== 'released' ? s.rowHit : ''}>
+                    <td title={`${e.market === 'TWSE' ? '上市' : '上櫃'}・${e.reason || ''}`}><b>{e.code}</b> {e.name}</td>
+                    <td>{e.round === 2 ? '第二次' : '第一次'}</td>
+                    <td>{md(e.start)}～{md(e.end)}</td>
+                    <td>{e.status === 'released' ? '已出關' : e.status === 'upcoming' ? '未開始' : `第 ${e.dayIdx}/${e.nd} 日`}</td>
+                    <td>{e.entryDate ? md(e.entryDate) : <span className={s.soft}>{md(e.planEntry)}</span>}</td>
+                    <td>{e.exitDate ? md(e.exitDate) : <span className={s.soft}>{md(e.planExit)}</span>}</td>
+                    {CONDS.map((c) => <CondCell key={c.key} e={e} k={c.key} />)}
+                    <td className={s.num}><b>{e.status === 'upcoming' ? '—' : e.score}</b></td>
+                    <td className={s.num}>{f.rel != null ? f.rel.toFixed(2) : '—'}</td>
+                    <td className={`${s.num} ${cls(f.t5)}`}>{f.t5 != null ? pct(f.t5) : '—'}</td>
+                    <td className={s.num}>{f.rs ?? '—'}</td>
+                    <td className={s.num}>{f.hl != null ? f.hl.toFixed(2) : '—'}</td>
+                    <td>{e.status === 'upcoming' ? <span className={s.soft}>待判定</span> : <StratBadges e={e} />}{e.lockUp && <span className={s.badgeWarn}>一字漲停</span>}</td>
+                    <td className={`${s.num} ${cls(e.ret)}`} title={e.entryPx ? `進場 ${e.entryPx}${e.exitPx ? `，出場 ${e.exitPx}` : `，最新 ${e.last?.c}`}（已扣成本）` : ''}>{e.ret != null ? pct(e.ret) : '—'}{e.ret != null && !e.exitPx && <span className={s.soft}>*</span>}</td>
+                    <td>{e.status !== 'released' && e.entryPossible ? <button type="button" className={held ? s.btn : s.btnPrimary} disabled={held || !paper} onClick={() => addOrder(e)}>{held ? '已下單' : '模擬買進'}</button> : null}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        <div className={s.legend}>
+          ✓ 符合、✗ 不符合、— 尚無資料。報酬：處置第 4 日開盤進場至出關日開盤（已扣成本約 {(COST_RT * 100).toFixed(2)}%），* 為尚未出關、以最新收盤估。藍底為符合所選策略的處置中股票。<br />
+          {CONDS.map((c) => `${c.short}＝${c.label}`).join('；')}。
+        </div>
+      </section>
+
+      {/* 自動模擬 */}
+      <section className={s.card}>
+        <h2 className={s.cardTitle}>自動模擬：策略 A <span className={s.sub}>{sim ? `${sim.startDate} 起，每日收盤後依規則自動買賣（同時最多 ${sim.params?.K} 檔、不借錢、成本已扣）` : '尚未開始'}</span></h2>
+        {sim && simStats && (
+          <>
+            <div className={s.stats}>
+              <div className={s.stat}><div className={s.statLabel}>權益</div><div className={s.statVal}>{money(sim.equity)}</div></div>
+              <div className={s.stat}><div className={s.statLabel}>總報酬</div><div className={`${s.statVal} ${cls(simStats.ret)}`}>{pct(simStats.ret)}</div></div>
+              <div className={s.stat}><div className={s.statLabel}>同期加權／櫃買</div><div className={s.statVal}><span className={cls(simStats.tw)}>{pct(simStats.tw)}</span>／<span className={cls(simStats.tp)}>{pct(simStats.tp)}</span></div></div>
+              <div className={s.stat}><div className={s.statLabel}>最大回檔</div><div className={s.statVal}>{pct(simStats.mdd)}</div></div>
+              <div className={s.stat}><div className={s.statLabel}>已平倉筆數／勝率</div><div className={s.statVal}>{simStats.n}／{simStats.win != null ? `${Math.round(simStats.win * 100)}%` : '—'}</div></div>
+              <div className={s.stat}><div className={s.statLabel}>平均每筆</div><div className={`${s.statVal} ${cls(simStats.avg)}`}>{pct(simStats.avg)}</div></div>
+            </div>
+            <EqChart data={sim.curve} color={accent} />
+            <div className={s.grid2} style={{ marginTop: 10 }}>
+              <div>
+                <div className={s.guideHead}>持股（{sim.positions.length}）</div>
+                {sim.positions.length ? (
+                  <div className={s.tableWrap}><table className={s.table}><thead><tr><th>股票</th><th>買進</th><th className={s.num}>買價</th><th className={s.num}>現價</th><th className={s.num}>報酬</th><th className={s.num}>部位</th><th>預計賣出</th></tr></thead>
+                    <tbody>{sim.positions.map((p) => { const r = p.last / p.entryPx - 1 - COST_RT / 2; return <tr key={p.id}><td>{p.code} {p.name}{p.w > 1 && <span className={s.badge}>×2</span>}</td><td>{md(p.entryDate)}</td><td className={s.num}>{p.entryPx}</td><td className={s.num}>{p.last}</td><td className={`${s.num} ${cls(r)}`}>{pct(r)}</td><td className={s.num}>{money(p.alloc)}</td><td>{md(p.exitPlan)}</td></tr>; })}</tbody></table></div>
+                ) : <div className={s.empty}>目前空手。</div>}
+                <div className={s.legend}>明日開盤待買：{sim.pending?.buys?.length ? sim.pending.buys.map((b) => `${b.code} ${b.name}${b.w > 1 ? '（2 倍）' : ''}`).join('、') : '無'}</div>
+              </div>
+              <div>
+                <div className={s.guideHead}>已平倉（{(sim.closed || []).length}）</div>
+                {(sim.closed || []).length ? (
+                  <div className={s.tableWrap}><table className={s.table}><thead><tr><th>股票</th><th>買進</th><th>賣出</th><th className={s.num}>報酬</th><th className={s.num}>損益</th></tr></thead>
+                    <tbody>{[...sim.closed].reverse().slice(0, 40).map((t) => <tr key={t.id + t.exitDate}><td>{t.code} {t.name}</td><td>{md(t.entryDate)} {t.entryPx}</td><td>{md(t.exitDate)} {t.exitPx}</td><td className={`${s.num} ${cls(t.ret)}`}>{pct(t.ret)}</td><td className={`${s.num} ${cls(t.pnl)}`}>{money(t.pnl)}</td></tr>)}</tbody></table></div>
+                ) : <div className={s.empty}>尚無平倉紀錄。</div>}
+              </div>
+            </div>
+          </>
+        )}
+      </section>
+
+      {/* 手動模擬 */}
+      <section className={s.card}>
+        <h2 className={s.cardTitle}>手動模擬 <span className={s.sub}>在追蹤表按「模擬買進」：以預計買進日開盤成交、預計出關日開盤賣出，可改日期或刪除</span></h2>
+        {note && <div className={s.notice}>{note}</div>}
+        {paper && ps && (
+          <>
+            <div className={s.filters}>
+              <label>每筆金額 <input className={s.input} type="number" step="100000" min="0" value={paper.perTrade} onChange={(e) => save({ ...paper, perTrade: Number(e.target.value) || 0 })} /></label>
+              <label>起始資金 <input className={s.input} type="number" step="1000000" min="0" value={paper.capital} onChange={(e) => save({ ...paper, capital: Number(e.target.value) || 0 })} /></label>
+              <span className={s.soft}>儲存位置：{where === 'cloud' ? '雲端（Firestore）' : '這台裝置'}</span>
+            </div>
+            <div className={s.stats}>
+              <div className={s.stat}><div className={s.statLabel}>已實現損益</div><div className={`${s.statVal} ${cls(ps.realized)}`}>{money(ps.realized)}</div></div>
+              <div className={s.stat}><div className={s.statLabel}>未實現損益</div><div className={`${s.statVal} ${cls(ps.unreal)}`}>{money(ps.unreal)}</div></div>
+              <div className={s.stat}><div className={s.statLabel}>總報酬（對起始資金）</div><div className={`${s.statVal} ${cls(ps.realized + ps.unreal)}`}>{paper.capital ? pct((ps.realized + ps.unreal) / paper.capital) : '—'}</div></div>
+              <div className={s.stat}><div className={s.statLabel}>已平倉／勝率</div><div className={s.statVal}>{ps.closed.length}／{ps.closed.length ? `${Math.round((ps.wins / ps.closed.length) * 100)}%` : '—'}</div></div>
+              <div className={s.stat}><div className={s.statLabel}>平均每筆</div><div className={`${s.statVal} ${cls(ps.avg)}`}>{pct(ps.avg)}</div></div>
+            </div>
+            {(paper.orders || []).length ? (
+              <div className={s.tableWrap}>
+                <table className={s.table}>
+                  <thead><tr><th>股票</th><th>狀態</th><th>買進日</th><th className={s.num}>買價</th><th>賣出日</th><th className={s.num}>賣價／現價</th><th className={s.num}>金額</th><th className={s.num}>報酬</th><th className={s.num}>損益</th><th /></tr></thead>
+                  <tbody>
+                    {[...paper.orders].reverse().map((o) => {
+                      const px = o.exitPx || o.lastPx;
+                      const r = o.entryPx && px ? ps.r(o, px) : null;
+                      const st = !o.entryPx ? '待成交' : o.exitPx ? '已平倉' : '持有中';
+                      return (
+                        <tr key={o.id}>
+                          <td>{o.code} {o.name}</td>
+                          <td>{st}</td>
+                          <td>{o.entryPx ? md(o.buyDate) : <input className={s.input} type="date" value={o.buyDate} onChange={(e) => updOrder(o.id, { buyDate: e.target.value })} />}</td>
+                          <td className={s.num}>{o.entryPx ?? '—'}</td>
+                          <td>{o.exitPx ? md(o.sellDate) : <input className={s.input} type="date" value={o.sellDate || ''} onChange={(e) => updOrder(o.id, { sellDate: e.target.value })} />}</td>
+                          <td className={s.num}>{px ?? '—'}{!o.exitPx && o.lastPx ? <span className={s.soft}>（{md(o.lastDate)}）</span> : null}</td>
+                          <td className={s.num}>{money(o.amount)}</td>
+                          <td className={`${s.num} ${cls(r)}`}>{pct(r)}</td>
+                          <td className={`${s.num} ${cls(r)}`}>{r != null ? money(o.amount * r) : '—'}</td>
+                          <td>
+                            {o.entryPx && !o.exitPx && <button type="button" className={s.btn} onClick={() => updOrder(o.id, { sellDate: nextWeekday(main.asOf) })}>改下一交易日賣</button>}{' '}
+                            <button type="button" className={s.btn} onClick={() => delOrder(o.id)}>刪除</button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : <div className={s.empty}>尚無模擬單。</div>}
+            <div className={s.legend}>成交價取該日開盤價（資料每日收盤後更新）；尚未到的日期會顯示「待成交」。報酬已扣處置期間交易成本（買賣合計約 {(COST_RT * 100).toFixed(2)}%）。</div>
+          </>
+        )}
+      </section>
+    </div>
+  );
+}

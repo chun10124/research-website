@@ -145,6 +145,11 @@ const config = {
             label: '籌碼',
             position: 'left',
           },
+          {
+            to: '/disposition',
+            label: '處置股',
+            position: 'left',
+          },
         ],
       },
       footer: {

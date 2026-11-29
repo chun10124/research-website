@@ -19,6 +19,7 @@ on:
           - priceVolume
           - holdingsRevenue
           - futuresChips  # 籌碼頁：期交所期貨／選擇權籌碼一年份預算 → ibdRsMeta/futuresChips
+          - disposition   # 處置股頁：處置名單、因子、交易引導、策略 A 模擬 → ibdRsMeta/disposition*（平常接在 holdingsRevenue 之後自動跑）
       limit:
         description: '限制檔數（0=全部，測試可填 3）'
         required: false
@@ -104,6 +105,13 @@ jobs:
               echo "::error::RS 同步失敗（追蹤表價量已續跑完成），請檢視上方 [rs] 日誌"
               exit 1
             fi
+          elif [ "$MODE" = "holdingsRevenue" ]; then
+            # 21:37 場：外資持股／營收之後接處置股頁（此時投信 20:00、融資 21:00 已公布）。
+            # 處置股失敗不影響追蹤表結果，但要讓 job 標紅
+            HR_FAILED=0
+            SYNC_MODE=holdingsRevenue SYNC_LIMIT="$LIMIT" node "$B" || HR_FAILED=1
+            SYNC_MODE=disposition node "$B" || { echo "::error::處置股頁同步失敗，請檢視上方 [disposition] 日誌"; exit 1; }
+            if [ "$HR_FAILED" = "1" ]; then echo "::error::外資持股／營收同步失敗（處置股頁已續跑完成）"; exit 1; fi
           else
             SYNC_MODE="$MODE" SYNC_LIMIT="$LIMIT" node "$B"
           fi
