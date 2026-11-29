@@ -16,7 +16,7 @@ export const MG_HI = -0.05;
 /** 策略用到的 5 個條件。前 2 個是進場條件，後 3 個是加碼條件 */
 export const CONDS = [
   { key: 'relHigh', label: '相對成交值高', short: '量大', role: 'entry', desc: '20 日均成交值占全市場比例 ≥ 過去一年處置股中位數' },
-  { key: 'up20', label: '大盤站上月線', short: '月線', role: 'entry', desc: '所屬指數（上市看加權、上櫃看櫃買）前一日收盤在 20 日均線之上' },
+  { key: 'up20', label: '大盤站上月線', short: '月線', role: 'entry', desc: '所屬指數（上市看加權指數、上櫃看櫃買指數）前一日收盤在 20 日均線之上' },
   { key: 'round2', label: '第二次處置', short: '二次', role: 'boost', desc: '最近 30 個營業日內第二次以上遭處置' },
   { key: 'trustBuy', label: '投信買超', short: '投信', role: 'boost', desc: '進場前 5 個交易日投信淨買超 > 0' },
   { key: 'mgDown', label: '融資減少 5–20%', short: '融資減', role: 'boost', desc: '處置前一日至進場前一日，融資餘額減少 5%～20%' },
@@ -27,17 +27,17 @@ export const CONDS = [
  * mode：any＝符合任一加碼條件部位 2 倍；tier＝符合 1 項 2 倍、2 項以上 3 倍。
  */
 export const STRATEGIES = [
-  { key: 'S1', label: '策略 1', mode: 'any', cap: 1.0, short: '加碼 2 倍・不借錢',
+  { key: 'S1', label: '標準', mode: 'any', cap: 1.0, short: '加碼 2 倍・不借錢',
     rule: '第二次處置、投信買超、融資減少 5–20%，任一符合部位 2 倍並優先；總部位不超過 1 倍',
     bt: { is: '+69%／−25%', oos: '+169%／−21%', win: '65%／67%', n1: '+27%', n2: '−7%' } },
-  { key: 'S2', label: '策略 2', mode: 'any', cap: 1.5, short: '加碼 2 倍・1.5 倍槓桿',
-    rule: '加碼方式同策略 1；總部位最多 1.5 倍（借款按年息 6.5% 計）',
+  { key: 'S2', label: '標準_槓', mode: 'any', cap: 1.5, short: '加碼 2 倍・1.5 倍槓桿',
+    rule: '加碼方式同「標準」；總部位最多 1.5 倍（借款按年息 6.5% 計）',
     bt: { is: '+68%／−26%', oos: '+241%／−23%', win: '65%／69%', n1: '+34%', n2: '−8%' } },
-  { key: 'S3', label: '策略 3', mode: 'tier', cap: 1.0, short: '分級加碼・不借錢',
+  { key: 'S3', label: '加權', mode: 'tier', cap: 1.0, short: '分級加碼・不借錢',
     rule: '三個加碼條件符合 1 項部位 2 倍、2 項以上 3 倍並優先；總部位不超過 1 倍',
     bt: { is: '+69%／−25%', oos: '+180%／−19%', win: '66%／68%', n1: '+20%', n2: '−7%' } },
-  { key: 'S4', label: '策略 4', mode: 'tier', cap: 1.5, short: '分級加碼・1.5 倍槓桿',
-    rule: '加碼方式同策略 3；總部位最多 1.5 倍（借款按年息 6.5% 計）',
+  { key: 'S4', label: '加權_槓', mode: 'tier', cap: 1.5, short: '分級加碼・1.5 倍槓桿',
+    rule: '加碼方式同「加權」；總部位最多 1.5 倍（借款按年息 6.5% 計）',
     bt: { is: '+69%／−24%', oos: '+248%／−25%', win: '65%／69%', n1: '+30%', n2: '−10%' } },
 ];
 

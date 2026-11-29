@@ -205,7 +205,7 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
   const M = marketState(idx);
   const asOf = M.cal[M.cal.length - 1];
   const calPos = Object.fromEntries(M.cal.map((d, i) => [d, i]));
-  onLog(`[disposition] 資料日 ${asOf}（加權 ${M.st.TAIEX[asOf]?.c}、櫃買 ${M.st.TPEx[asOf]?.c}）`);
+  onLog(`[disposition] 資料日 ${asOf}（加權指數 ${M.st.TAIEX[asOf]?.c}、櫃買指數 ${M.st.TPEx[asOf]?.c}）`);
 
   // 2. 注意股（逐日累積，保留 90 天）與處置名單 → 事件
   hist.att = hist.att || {};

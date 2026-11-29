@@ -250,7 +250,7 @@ export default function DispositionPage() {
         {['TAIEX', 'TPEx'].map((k) => {
           const m = mk[k];
           if (!m) return null;
-          return <span key={k} className={`${s.meta} ${m.up ? s.up : s.down}`} title={`20 日線 ${Math.round(m.ma20).toLocaleString()}`}>{k === 'TAIEX' ? '加權' : '櫃買'} {m.up ? '月線上' : '月線下'}</span>;
+          return <span key={k} className={`${s.meta} ${m.up ? s.up : s.down}`} title={`20 日線 ${Math.round(m.ma20).toLocaleString()}`}>{k === 'TAIEX' ? '上市' : '上櫃'} {m.up ? '月線上' : '月線下'}</span>;
         })}
         <span className={s.meta} title={`過去一年 ${main.relN} 筆處置事件的中位數`}>相對成交值門檻 萬分之 {main.relThr?.toFixed(2)}</span>
       </div>
@@ -400,7 +400,7 @@ export default function DispositionPage() {
             <div className={s.stats}>
               <div className={s.stat}><div className={s.statLabel}>權益</div><div className={s.statVal}>{money(sim.equity)}</div></div>
               <div className={s.stat}><div className={s.statLabel}>總報酬</div><div className={`${s.statVal} ${cls(simStats.ret)}`}>{pct(simStats.ret)}</div></div>
-              <div className={s.stat}><div className={s.statLabel}>同期加權／櫃買</div><div className={s.statVal}><span className={cls(simStats.tw)}>{pct(simStats.tw)}</span>／<span className={cls(simStats.tp)}>{pct(simStats.tp)}</span></div></div>
+              <div className={s.stat}><div className={s.statLabel}>同期上市／上櫃指數</div><div className={s.statVal}><span className={cls(simStats.tw)}>{pct(simStats.tw)}</span>／<span className={cls(simStats.tp)}>{pct(simStats.tp)}</span></div></div>
               <div className={s.stat}><div className={s.statLabel}>最大回檔</div><div className={s.statVal}>{pct(simStats.mdd)}</div></div>
               <div className={s.stat}><div className={s.statLabel}>已平倉筆數／勝率</div><div className={s.statVal}>{simStats.n}／{simStats.win != null ? `${Math.round(simStats.win * 100)}%` : '—'}</div></div>
               <div className={s.stat}><div className={s.statLabel}>平均每筆</div><div className={`${s.statVal} ${cls(simStats.avg)}`}>{pct(simStats.avg)}</div></div>
