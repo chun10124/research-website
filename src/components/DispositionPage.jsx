@@ -9,7 +9,7 @@ import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, CartesianG
 import useBaseUrl from '@docusaurus/useBaseUrl';
 import { db } from '../utils/firebaseConfig';
 import { useAuth } from '../utils/useAuth';
-import { CONDS, STRATEGIES, RULE_TEXT, COST_RT, nextWeekday } from '../features/Disposition/dispositionRules';
+import { CONDS, STRATEGIES, RULE_TEXT, COST_RT, TRACK_KEYS, trackLabel, nextWeekday } from '../features/Disposition/dispositionRules';
 import s from './DispositionPage.module.css';
 
 const PAPER_REF = () => doc(db, 'disposition_paper', 'main');
@@ -125,7 +125,21 @@ function CondCell({ e, k }) {
   return <td className={s.c}><span className={v ? s.yes : s.no}>{v ? '✓' : '✗'}</span></td>;
 }
 
+/** 進場日比較：每個進場日的筆數、勝率、平均、中位數 */
+function trackTable(items) {
+  return TRACK_KEYS.map((k) => {
+    // 已完成事件存數字；處置中事件存 { ret, done, ... }
+    const v = items.map((x) => { const t = x.track?.[k]; return t != null && typeof t === 'object' ? t.ret : t; }).filter((r) => r != null && Number.isFinite(r));
+    const sorted = [...v].sort((a, b) => a - b);
+    const mean = v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
+    const sd = v.length > 1 ? Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / (v.length - 1)) : null;
+    return { k, n: v.length, win: v.length ? v.filter((r) => r > 0).length / v.length : null, mean,
+      med: v.length ? sorted[Math.floor((v.length - 1) / 2)] : null, t: sd ? mean / (sd / Math.sqrt(v.length)) : null };
+  });
+}
+
 function StratBadges({ e }) {
+  if (e.decline) return <span className={s.badgeWarn} title={e.declineBy === 'att' ? '處置前的注意公告只有跌幅類' : '尚無注意紀錄，依處置前 6 日下跌判斷'}>跌幅處置・不列入</span>;
   const out = [];
   if (e.flags?.A) out.push(<span key="A" className={s.badge}>A{e.flags.w > 1 ? '×2' : ''}</span>);
   if (e.flags?.s3) out.push(<span key="s3" className={s.badge}>三</span>);
@@ -139,6 +153,9 @@ export default function DispositionPage() {
   const { user } = useAuth();
   const [main, setMain] = useState(null);
   const [sim, setSim] = useState(null);
+  const [hist, setHist] = useState(null);
+  const [trkScope, setTrkScope] = useState('strat');
+  const [trkOpen, setTrkOpen] = useState(true);
   const [err, setErr] = useState('');
   const [strat, setStrat] = useState('A');
   const [statusF, setStatusF] = useState('live');
@@ -151,18 +168,19 @@ export default function DispositionPage() {
   useEffect(() => {
     (async () => {
       try {
-        const [a, b] = await Promise.all([getDoc(doc(db, 'ibdRsMeta', 'disposition')), getDoc(doc(db, 'ibdRsMeta', 'dispositionSim'))]);
+        const [a, b, c] = await Promise.all(['disposition', 'dispositionSim', 'dispositionHist'].map((id) => getDoc(doc(db, 'ibdRsMeta', id))));
         if (!a.exists()) {
           // 本機開發：每日同步尚未寫入時，讀本機乾跑結果（DISPOSITION_DRY=1 產生，放 static/dev/，不進版控）
           if (window.location.hostname === 'localhost') {
-            const r = await fetch(devUrl).catch(() => null);
-            if (r?.ok) { const j = await r.json(); setMain(j.main); setSim(j.sim); return; }
+            const r = await fetch(devUrl, { cache: 'no-store' }).catch(() => null);
+            if (r?.ok) { const j = await r.json(); setMain(j.main); setSim(j.sim); setHist(j.hist); return; }
           }
           setErr('尚無資料：每日同步（21:37 場之後）第一次執行後才會出現。');
           return;
         }
         setMain(JSON.parse(a.data().json));
         if (b.exists()) setSim(JSON.parse(b.data().json));
+        if (c.exists()) setHist(JSON.parse(c.data().json));
       } catch (e) { setErr('讀取失敗：' + (e?.message || e)); }
     })();
   }, []);
@@ -230,29 +248,30 @@ export default function DispositionPage() {
     <div className={s.root}>
       <div className={s.head}>
         <h1 className={s.title}>處置股</h1>
-        <span className={s.meta}>資料日 {main.asOf}（收盤後約 21:40 更新）・{RULE_TEXT}</span>
-      </div>
-      <div className={s.chips}>
+        <span className={s.meta}>資料日 {main.asOf}</span>
         {['TAIEX', 'TPEx'].map((k) => {
           const m = mk[k];
           if (!m) return null;
-          return <span key={k} className={m.up ? s.chipUp : s.chipDown}>{k === 'TAIEX' ? '加權' : '櫃買'} {m.c?.toLocaleString()}　{m.up ? '站上' : '低於'} 20 日線 {Math.round(m.ma20).toLocaleString()}</span>;
+          return <span key={k} className={`${s.meta} ${m.up ? s.up : s.down}`} title={`20 日線 ${Math.round(m.ma20).toLocaleString()}`}>{k === 'TAIEX' ? '加權' : '櫃買'} {m.up ? '月線上' : '月線下'}</span>;
         })}
-        <span className={s.chip}>相對成交值門檻：全市場萬分之 {main.relThr?.toFixed(2)}（過去一年 {main.relN} 筆處置事件中位數）</span>
+        <span className={s.meta} title={`過去一年 ${main.relN} 筆處置事件的中位數`}>相對成交值門檻 萬分之 {main.relThr?.toFixed(2)}</span>
       </div>
 
       <div className={s.seg} role="tablist" aria-label="選擇策略">
         {STRATEGIES.map((x) => <button key={x.key} type="button" className={strat === x.key ? s.on : ''} onClick={() => setStrat(x.key)}>{x.label}</button>)}
       </div>
-      <p className={s.rule}><b>{stratInfo.label}：</b>{stratInfo.rule}。<span className={s.soft}>回測：{stratInfo.bt}</span></p>
+      <details className={s.ruleBox}>
+        <summary>規則與回測</summary>
+        <p className={s.rule}>{stratInfo.rule}。<span className={s.soft}>回測：{stratInfo.bt}</span><br /><span className={s.soft}>{RULE_TEXT}</span></p>
+      </details>
       {strat === 'A' && !(mk.TAIEX?.up || mk.TPEx?.up) && <div className={s.notice}>目前加權與櫃買都低於 20 日均線，策略 A 暫停開新倉（已持有的照原規則出關賣出）。</div>}
 
       {/* 交易引導 */}
       <section className={s.card}>
-        <h2 className={s.cardTitle}>交易引導 <span className={s.sub}>下一個交易日（預估 {g.nextDay}，遇假日順延）開盤</span></h2>
+        <h2 className={s.cardTitle}>交易引導 <span className={s.sub}>下一個交易日開盤</span></h2>
         <div className={s.grid2}>
           <div className={s.guideBox}>
-            <div className={`${s.guideHead} ${s.buy}`}>買進（處置第 4 日）・{stratInfo.label}</div>
+            <div className={`${s.guideHead} ${s.buy}`}>買進・{stratInfo.label}</div>
             {buyHit.length ? (
               <ol className={s.list}>{buyHit.map((e) => <li key={e.id}><b>{e.code} {e.name}</b>　{e.round === 2 ? '第二次處置' : '第一次'}・符合 {e.score}/9{strat === 'A' && e.flags.w > 1 ? '・部位 2 倍' : ''}　<span className={s.soft}>預計 {md(e.planExit)} 開盤賣</span></li>)}</ol>
             ) : <div className={s.empty}>無。{buys.length ? `共 ${buys.length} 檔明天進入第 4 日，但不符合所選策略。` : '明天沒有進入處置第 4 日的股票。'}</div>}
@@ -334,6 +353,47 @@ export default function DispositionPage() {
           {CONDS.map((c) => `${c.short}＝${c.label}`).join('；')}。
         </div>
       </section>
+
+      {/* 進場日比較 */}
+      {(() => {
+        const done = hist?.done || [];
+        const live = (main.events || []).filter((e) => !e.exitPx && e.track && Object.keys(e.track).length);
+        const pick = (x) => (trkScope === 'decline' ? x.decline : trkScope === 'all' ? !x.decline : !!x.flags?.[strat]);
+        const items = [...done.filter(pick), ...(trkOpen ? live.filter(pick) : [])];
+        const tb = trackTable(items);
+        const best = tb.filter((r) => r.n >= 5).reduce((a, r) => (a == null || r.mean > a.mean ? r : a), null);
+        return (
+          <section className={s.card}>
+            <h2 className={s.cardTitle}>進場日比較 <span className={s.sub}>每一檔都同時記錄「哪天開盤買、出關日開盤賣」，逐日累積（已完成 {done.length} 檔）</span></h2>
+            <div className={s.filters}>
+              <div className={s.seg}>
+                {[['strat', `符合「${stratInfo.label}」`], ['all', '全部處置股（不含跌幅）'], ['decline', '只看跌幅處置']].map(([k, l]) => <button key={k} type="button" className={trkScope === k ? s.on : ''} onClick={() => setTrkScope(k)}>{l}</button>)}
+              </div>
+              <label><input type="checkbox" checked={trkOpen} onChange={(e) => setTrkOpen(e.target.checked)} /> 含尚未出關（以最新收盤估）</label>
+            </div>
+            <div className={s.tableWrap}>
+              <table className={s.table}>
+                <thead><tr><th>進場</th><th className={s.num}>筆數</th><th className={s.num}>勝率</th><th className={s.num}>平均每筆</th><th className={s.num}>中位數</th><th className={s.num}>t 值</th></tr></thead>
+                <tbody>{tb.map((r) => (
+                  <tr key={r.k} className={best && best.k === r.k ? s.rowHit : ''}>
+                    <td>{trackLabel(r.k)}{r.k === 4 && <span className={s.soft}>（目前規則）</span>}</td>
+                    <td className={s.num}>{r.n}</td>
+                    <td className={s.num}>{r.win != null ? `${Math.round(r.win * 100)}%` : '—'}</td>
+                    <td className={`${s.num} ${cls(r.mean)}`}>{pct(r.mean, 2)}</td>
+                    <td className={`${s.num} ${cls(r.med)}`}>{pct(r.med, 2)}</td>
+                    <td className={s.num}>{r.t != null ? r.t.toFixed(1).replace('-', '−') : '—'}</td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+            <div className={s.legend}>
+              出場一律為出關日開盤，已扣成本。藍底為目前平均最高（筆數 ≥ 5）。<br />
+              注意：「處置前 1–3 日」是事後已知會被處置才回頭算的，實際上當時不知道哪些會被處置，有選樣偏誤，只能參考；處置第 1–3 日進場時，策略三、A 所需的第 3 日因子也還不知道。
+              每日注意股名單已開始保存，累積後可另做「從注意開始、不限最後是否被處置」的公平比較。
+            </div>
+          </section>
+        );
+      })()}
 
       {/* 自動模擬 */}
       <section className={s.card}>

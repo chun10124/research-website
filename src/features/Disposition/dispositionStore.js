@@ -18,7 +18,7 @@ import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '../../utils/firebaseConfig';
 import { fetchYahooHistoricalPriceVolumeMaps } from '../StockAnalysis/api/stockApi';
 import SEED from './dispositionSeed.json';
-import { COST_RT, SIM_START_EQUITY, SIM_K, SIM_CAP, SIM_LIQ, REL_WINDOW, evaluate, taipeiToday, nextWeekday } from './dispositionRules';
+import { COST_RT, SIM_START_EQUITY, SIM_K, SIM_CAP, SIM_LIQ, REL_WINDOW, TRACK_KEYS, evaluate, taipeiToday, nextWeekday } from './dispositionRules';
 
 const SCHEMA = 1;
 const MAIN_REF = () => doc(db, 'ibdRsMeta', 'disposition');
@@ -102,6 +102,23 @@ async function fetchDispositionList() {
     });
   }
   return out.filter((e) => e.start && e.end);
+}
+
+/** 注意股名單（每天存一份，供判斷跌幅處置、日後做「從注意開始」的公平回測）。
+    回傳 { date: [[market, code, kind]] }，kind：dn＝跌幅、up＝漲幅、ot＝其他（週轉率、當沖等） */
+async function fetchAttention() {
+  const out = {};
+  const kind = (s) => (/跌/.test(s) ? 'dn' : /漲/.test(s) ? 'up' : 'ot');
+  const push = (d, m, c, txt) => { if (!d || !isCommon(c)) return; (out[d] ||= []).push([m, c, kind(txt)]); };
+  try {
+    const tw = await getJson('https://openapi.twse.com.tw/v1/announcement/notice');
+    for (const r of tw || []) push(rocToIso(r.Date), 'TWSE', String(r.Code || '').trim(), String(r.TradingInfoForAttention || ''));
+  } catch (e) { console.warn('[disposition] 證交所注意股抓取失敗：', e.message); }
+  const u = 'https://www.tpex.org.tw/openapi/v1/tpex_trading_warning_information';
+  let tp = null;
+  try { tp = await getJson(u); } catch { try { tp = await getJson(u, { proxy: true }); } catch (e) { console.warn('[disposition] 櫃買注意股抓取失敗：', e.message); } }
+  for (const r of tp || []) push(rocToIso(r.Date), 'TPEX', String(r.SecuritiesCompanyCode || '').trim(), String(r.TradingInformation || ''));
+  return out;
 }
 
 async function fetchIndexes(start) {
@@ -203,7 +220,12 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
   const calPos = Object.fromEntries(M.cal.map((d, i) => [d, i]));
   onLog(`[disposition] 資料日 ${asOf}（加權 ${M.st.TAIEX[asOf]?.c}、櫃買 ${M.st.TPEx[asOf]?.c}）`);
 
-  // 2. 處置名單 → 事件
+  // 2. 注意股（逐日累積，保留 90 天）與處置名單 → 事件
+  hist.att = hist.att || {};
+  const att = await fetchAttention();
+  for (const [d, rows] of Object.entries(att)) hist.att[d] = rows;
+  for (const d of Object.keys(hist.att)) if (d < addDays(asOf, -90)) delete hist.att[d];
+  hist.done = hist.done || [];
   const list = await fetchDispositionList();
   onLog(`[disposition] 處置名單（普通股）${list.length} 筆`);
   const prevEvents = Object.fromEntries((prevMain?.events || []).map((e) => [e.id, e]));
@@ -294,7 +316,20 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
     } else if (status === 'upcoming') {
       e.f = { up20: M.st[e.market === 'TWSE' ? 'TAIEX' : 'TPEx'][asOf]?.up ?? null, rs: await getRs(e.code), asOf };
     }
-    const ev = evaluate(e.f || {}, e.round);
+    // 跌幅處置：處置前 10 個交易日內的注意公告只有跌幅類（研究：注意公告內容含「跌」且不含「漲」）；
+    // 還沒累積到注意紀錄時，改用處置前 6 日報酬 < 0 判斷（研究資料中可抓到 324／326 筆，另多抓 179 筆）
+    if (e.declineBy !== 'att' && bars.length) {
+      const si = calPos[e.start];
+      const win = si != null ? M.cal.slice(Math.max(0, si - 10), si) : [];
+      const kinds = win.flatMap((d) => (hist.att[d] || []).filter((x) => x[1] === e.code).map((x) => x[2]));
+      if (kinds.length) { e.decline = kinds.includes('dn') && !kinds.includes('up'); e.declineBy = 'att'; }
+      else {
+        const bi = bars.findIndex((x) => x[0] >= e.start);
+        const pre6 = bi >= 7 ? bars[bi - 1][4] / bars[bi - 7][4] - 1 : null;
+        e.decline = pre6 != null && pre6 < 0; e.declineBy = 'price'; e.pre6 = r4(pre6);
+      }
+    }
+    const ev = evaluate(e.f || {}, e.round, !!e.decline);
     Object.assign(e, ev);
     // 價格與報酬
     const bm = Object.fromEntries(bars.map((x) => [x[0], x]));
@@ -305,6 +340,27 @@ export async function buildAndStoreDisposition({ dryRun = false, onLog = console
     const lastB = bars[bars.length - 1];
     e.last = lastB ? { d: lastB[0], c: lastB[4] } : null;
     e.ret = e.entryPx && !e.lockUp ? r4((e.exitPx || e.last?.c) / e.entryPx - 1 - (e.exitPx ? COST_RT : COST_RT / 2)) : null;
+    // 進場日追蹤：每個進場日開盤買、出關日開盤賣（未出關者以最新收盤估）
+    e.track = {};
+    const si3 = calPos[e.start];
+    if (si3 != null) {
+      for (const k of TRACK_KEYS) {
+        if (k > 0 && k > e.nd) continue;
+        const d = M.cal[si3 + (k > 0 ? k - 1 : k)];
+        if (!d || (k > 0 && d > e.end)) continue;
+        const b = bm[d];
+        if (!b) continue;
+        const pc = bars[bars.indexOf(b) - 1]?.[4];
+        if (b[2] === b[3] && pc && b[1] / pc - 1 > 0.094) { e.track[k] = { d, lock: true }; continue; }
+        const px = e.exitPx || e.last?.c;
+        e.track[k] = { d, px: b[1], ret: px ? r4(px / b[1] - 1 - (e.exitPx ? COST_RT : COST_RT / 2)) : null, done: !!e.exitPx };
+      }
+      if (e.exitPx && !hist.done.some((x) => x.id === e.id)) {
+        hist.done.push({ id: e.id, code: e.code, name: e.name, start: e.start, exit: exitDate, round: e.round, decline: !!e.decline, score: e.score,
+          flags: { s1: e.flags.s1, s1b: e.flags.s1b, s2: e.flags.s2, s3: e.flags.s3, A: e.flags.A, w: e.flags.w },
+          track: Object.fromEntries(Object.entries(e.track).map(([k, v]) => [k, v.lock ? null : v.ret])) });
+      }
+    }
     // 頁面只需近 40 根（手動模擬成交與評價用）
     e.bars = bars.filter((x) => x[0] >= addDays(e.start, -45)).map((x) => [x[0], x[1], x[2], x[3], x[4]]);
   }

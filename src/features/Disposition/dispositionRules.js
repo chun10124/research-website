@@ -39,10 +39,14 @@ export const STRATEGIES = [
     bt: 'IS 年化 +51%／−17%，OOS +108%／−32%，勝率 56–57%' },
 ];
 
-export const RULE_TEXT = '處置第 4 個交易日開盤買進，出關日（處置最後一日的下一個交易日）開盤賣出。開盤一字漲停不買。';
+export const RULE_TEXT = '處置第 4 個交易日開盤買進，出關日（處置最後一日的下一個交易日）開盤賣出。開盤一字漲停不買。跌幅造成的處置不列入任何策略。';
 
-/** 由因子算出條件與策略旗標 */
-export function evaluate(f, round) {
+/** 進場日追蹤：處置開始前 3/2/1 個交易日、處置第 1–5 日開盤，出場一律出關日開盤 */
+export const TRACK_KEYS = [-3, -2, -1, 1, 2, 3, 4, 5];
+export const trackLabel = (k) => (k < 0 ? `處置前 ${-k} 日` : `處置第 ${k} 日`);
+
+/** 由因子算出條件與策略旗標。decline（跌幅造成的處置）不列入任何策略，但照樣追蹤 */
+export function evaluate(f, round, decline = false) {
   const conds = {
     round2: round === 2,
     relHigh: f.relHigh === true,
@@ -56,12 +60,13 @@ export function evaluate(f, round) {
   };
   const score = Object.values(conds).filter(Boolean).length;
   const trustBuy = f.t5 != null && f.t5 > 0;
+  const ok = !decline;
   const flags = {
-    s1: true,
-    s1b: trustBuy,
-    s2: round === 2,
-    s3: conds.relHigh,
-    A: conds.relHigh && conds.up20,
+    s1: ok,
+    s1b: ok && trustBuy,
+    s2: ok && round === 2,
+    s3: ok && conds.relHigh,
+    A: ok && conds.relHigh && conds.up20,
   };
   flags.w = flags.A && (round === 2 || trustBuy) ? 2 : 1;
   return { conds, score, flags };
