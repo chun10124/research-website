@@ -132,12 +132,16 @@ function ValCell({ show, ok, txt, center }) {
 function trackTable(items) {
   return TRACK_KEYS.map((k) => {
     // 已完成事件存數字；處置中事件存 { ret, done, ... }
-    const v = items.map((x) => { const t = x.track?.[k]; return t != null && typeof t === 'object' ? t.ret : t; }).filter((r) => r != null && Number.isFinite(r));
+    const rows = items.map((x) => { const t = x.track?.[k]; return { r: t != null && typeof t === 'object' ? t.ret : t, f: x.flags || {} }; })
+      .filter((o) => o.r != null && Number.isFinite(o.r));
+    const v = rows.map((o) => o.r);
     const sorted = [...v].sort((a, b) => a - b);
     const mean = v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
     const sd = v.length > 1 ? Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / (v.length - 1)) : null;
+    const wmean = (key) => { const ws = rows.map((o) => o.f[key] || 1); const W = ws.reduce((a, b) => a + b, 0); return W ? rows.reduce((a, o, i) => a + o.r * ws[i], 0) / W : null; };
     return { k, n: v.length, win: v.length ? v.filter((r) => r > 0).length / v.length : null, mean,
-      med: v.length ? sorted[Math.floor((v.length - 1) / 2)] : null, t: sd ? mean / (sd / Math.sqrt(v.length)) : null };
+      med: v.length ? sorted[Math.floor((v.length - 1) / 2)] : null, t: sd ? mean / (sd / Math.sqrt(v.length)) : null,
+      wStd: wmean('w_S1'), wTier: wmean('w_S3') };
   });
 }
 
@@ -355,43 +359,49 @@ export default function DispositionPage() {
         <div className={s.legend}>✓ 符合條件、✗ 不符合。因子以處置第 3 日收盤為準。報酬為第 4 日開盤買、出關日開盤賣（已扣成本，未出關者以最新收盤估）。點欄位標題可排序。</div>
       </section>
 
-      {/* 進場日比較 */}
+      {/* 進場日比較（預設收合） */}
       {(() => {
         const done = hist?.done || [];
         const live = (main.events || []).filter((e) => !e.exitPx && e.track && Object.keys(e.track).length);
-        const pick = (x) => (trkScope === 'decline' ? x.decline : trkScope === 'all' ? !x.decline : !!x.flags?.[strat]);
+        const pick = (x) => (trkScope === 'decline' ? x.decline : trkScope === 'all' ? !x.decline : !!x.flags?.pick);
         const items = [...done.filter(pick), ...(trkOpen ? live.filter(pick) : [])];
         const tb = trackTable(items);
-        const best = tb.filter((r) => r.n >= 5).reduce((a, r) => (a == null || r.mean > a.mean ? r : a), null);
+        const isStrat = trkScope === 'strat';
+        const keyOf = (r) => (isStrat ? r.wStd : r.mean);
+        const best = tb.filter((r) => r.n >= 5).reduce((a, r) => (a == null || keyOf(r) > keyOf(a) ? r : a), null);
         return (
           <section className={s.card}>
-            <h2 className={s.cardTitle}>進場日比較 <span className={s.sub}>每一檔都同時記錄「哪天開盤買、出關日開盤賣」，逐日累積（已完成 {done.length} 檔）</span></h2>
-            <div className={s.filters}>
-              <div className={s.seg}>
-                {[['strat', `符合「${stratInfo.label}」`], ['all', '全部處置股（不含跌幅）'], ['decline', '只看跌幅處置']].map(([k, l]) => <button key={k} type="button" className={trkScope === k ? s.on : ''} onClick={() => setTrkScope(k)}>{l}</button>)}
+            <details>
+              <summary className={s.cardTitle}>進場日比較 <span className={s.sub}>每一檔都記錄「哪天開盤買、出關日開盤賣」，逐日累積（已完成 {done.length} 檔）</span></summary>
+              <div className={s.filters} style={{ marginTop: 8 }}>
+                <div className={s.seg}>
+                  {[['strat', '符合四個策略'], ['all', '全部處置股（不含跌幅）'], ['decline', '只看跌幅處置']].map(([k, l]) => <button key={k} type="button" className={trkScope === k ? s.on : ''} onClick={() => setTrkScope(k)}>{l}</button>)}
+                </div>
+                <label><input type="checkbox" checked={trkOpen} onChange={(e) => setTrkOpen(e.target.checked)} /> 含尚未出關（以最新收盤估）</label>
               </div>
-              <label><input type="checkbox" checked={trkOpen} onChange={(e) => setTrkOpen(e.target.checked)} /> 含尚未出關（以最新收盤估）</label>
-            </div>
-            <div className={s.tableWrap}>
-              <table className={s.table}>
-                <thead><tr><th>進場</th><th className={s.num}>筆數</th><th className={s.num}>勝率</th><th className={s.num}>平均每筆</th><th className={s.num}>中位數</th><th className={s.num}>t 值</th></tr></thead>
-                <tbody>{tb.map((r) => (
-                  <tr key={r.k} className={best && best.k === r.k ? s.rowHit : ''}>
-                    <td>{trackLabel(r.k)}{r.k === 4 && <span className={s.soft}>（目前規則）</span>}</td>
-                    <td className={s.num}>{r.n}</td>
-                    <td className={s.num}>{r.win != null ? `${Math.round(r.win * 100)}%` : '—'}</td>
-                    <td className={`${s.num} ${cls(r.mean)}`}>{pct(r.mean, 2)}</td>
-                    <td className={`${s.num} ${cls(r.med)}`}>{pct(r.med, 2)}</td>
-                    <td className={s.num}>{r.t != null ? r.t.toFixed(1).replace('-', '−') : '—'}</td>
-                  </tr>
-                ))}</tbody>
-              </table>
-            </div>
-            <div className={s.legend}>
-              出場一律為出關日開盤，已扣成本。藍底為目前平均最高（筆數 ≥ 5）。<br />
-              注意：「處置前 1–3 日」是事後已知會被處置才回頭算的，實際上當時不知道哪些會被處置，有選樣偏誤，只能參考；處置第 1–3 日進場時，策略所需的第 3 日因子也還不知道。
-              每日注意股名單已開始保存，累積後可另做「從注意開始、不限最後是否被處置」的公平比較。
-            </div>
+              <div className={s.tableWrap}>
+                <table className={s.table}>
+                  <thead><tr><th>進場</th><th className={s.num}>筆數</th><th className={s.num}>勝率</th>
+                    {isStrat ? <><th className={s.num} title="依「標準」的部位倍數加權">標準／標準_槓 每筆</th><th className={s.num} title="依「加權」的部位倍數加權">加權／加權_槓 每筆</th><th className={s.num}>等權每筆</th></>
+                      : <><th className={s.num}>平均每筆</th><th className={s.num}>中位數</th></>}
+                    <th className={s.num}>t 值</th></tr></thead>
+                  <tbody>{tb.map((r) => (
+                    <tr key={r.k} className={best && best.k === r.k ? s.rowHit : ''}>
+                      <td>{trackLabel(r.k)}{r.k === 4 && <span className={s.soft}>（目前規則）</span>}</td>
+                      <td className={s.num}>{r.n}</td>
+                      <td className={s.num}>{r.win != null ? `${Math.round(r.win * 100)}%` : '—'}</td>
+                      {isStrat ? <><td className={`${s.num} ${cls(r.wStd)}`}>{pct(r.wStd, 2)}</td><td className={`${s.num} ${cls(r.wTier)}`}>{pct(r.wTier, 2)}</td><td className={`${s.num} ${cls(r.mean)}`}>{pct(r.mean, 2)}</td></>
+                        : <><td className={`${s.num} ${cls(r.mean)}`}>{pct(r.mean, 2)}</td><td className={`${s.num} ${cls(r.med)}`}>{pct(r.med, 2)}</td></>}
+                      <td className={s.num}>{r.t != null ? r.t.toFixed(1).replace('-', '−') : '—'}</td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+              </div>
+              <div className={s.legend}>
+                出場一律為出關日開盤，已扣成本；藍底為目前平均最高（筆數 ≥ 5）。四個策略選的股票相同，只差部位倍數與資金上限，所以每筆報酬依部位倍數加權；槓桿版的每筆報酬與不借錢版相同，差在資金規模。<br />
+                「處置前 1–3 日」是事後已知會被處置才回頭算的，有選樣偏誤，只能參考。
+              </div>
+            </details>
           </section>
         );
       })()}
