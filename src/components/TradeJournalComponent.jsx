@@ -1062,7 +1062,7 @@ function TradeJournal() {
               value={cashAdjForm.date}
               max={todayStr}
               onChange={(e) => setCashAdjForm((f) => ({ ...f, date: e.target.value }))}
-              style={{ flex: '1 1 140px', minWidth: 0, padding: '6px 8px', border: '1px solid var(--app-border)' }}
+              style={{ flex: '1 1 140px', minWidth: 0, padding: '6px 8px', border: '1px solid var(--app-border)', fontSize: '0.9rem' }}
             />
             <input
               type="text"
@@ -1071,7 +1071,7 @@ function TradeJournal() {
               onChange={(e) => setCashAdjForm((f) => ({ ...f, balance: e.target.value }))}
               onKeyDown={(e) => { if (e.key === 'Enter') handleAddCashAdjustment(); }}
               placeholder="券商現金餘額"
-              style={{ flex: '1 1 140px', minWidth: 0, padding: '6px 8px', border: '1px solid var(--app-border)' }}
+              style={{ flex: '1 1 140px', minWidth: 0, padding: '6px 8px', border: '1px solid var(--app-border)', fontSize: '0.9rem' }}
             />
             <button type="button" className="button button--primary button--sm" onClick={handleAddCashAdjustment}>
               校正
@@ -1082,7 +1082,7 @@ function TradeJournal() {
           </p>
 
           {cashLedger.calibrations.length > 0 && (
-            <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr 1fr auto', gap: '4px 12px', marginTop: '10px', fontSize: '0.85rem', fontVariantNumeric: 'tabular-nums', alignItems: 'center' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr 1fr auto', gap: '4px 12px', marginTop: '10px', fontSize: '0.9rem', fontVariantNumeric: 'tabular-nums', alignItems: 'center' }}>
               <span style={{ color: 'var(--app-text-soft)' }}>日期</span>
               <span style={{ color: 'var(--app-text-soft)', textAlign: 'right' }}>餘額</span>
               <span style={{ color: 'var(--app-text-soft)', textAlign: 'right' }}>差額</span>
