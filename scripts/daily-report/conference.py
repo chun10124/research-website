@@ -15,10 +15,16 @@ cache 保存），首次執行沒有基準，當天不標任何新增。
     隔天價格報告仍會標紅，不會因為前一晚籌碼報告已看過而被吃掉。
   籌碼報告（23:00）比先前所有快照（兩種報告都算）。
 """
-import datetime, html, json, re, urllib.parse, urllib.request
+import datetime, html, json, re, ssl, urllib.parse, urllib.request
 from pathlib import Path
 
 URL = 'https://mopsov.twse.com.tw/mops/web/ajax_t100sb02_1'
+
+# 2026-12 起 mopsov 多半只接受 TLS 1.2＋RSA 金鑰交換（AES256-GCM-SHA384），
+# Python 3.10+ 預設套件排除 RSA kx → SSLV3_ALERT_HANDSHAKE_FAILURE。
+# 改用 OpenSSL DEFAULT 套件；憑證與主機名驗證照舊。
+_SSL = ssl.create_default_context()
+_SSL.set_ciphers('DEFAULT')
 MARKETS = ('sii', 'otc')                     # 上市、上櫃；興櫃不在 RS 母體內
 
 _ROW = re.compile(r"<tr[^>]*data-type='body'[^>]*>(.*?)</tr>", re.S)
@@ -69,7 +75,7 @@ def _query(typek, roc_year, month, timeout=25):
                                    'TYPEK': typek, 'year': roc_year, 'month': f'{month:02d}',
                                    'co_id': ''}).encode()
     req = urllib.request.Request(URL, data=body, headers={'User-Agent': 'Mozilla/5.0'})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=timeout, context=_SSL) as r:
         t = r.read().decode('utf-8', 'replace')
     if 'data-type' not in t and '查詢無資料' not in t and '查無' not in t:
         # WAF 攔截頁或格式改版——寧可報錯讓報告顯示「無法取得」，也不要當成「沒有法說會」
