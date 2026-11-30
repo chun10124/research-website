@@ -110,6 +110,7 @@ export default function DispositionPage() {
   const [statusF, setStatusF] = useState('live');
   const [onlyHit, setOnlyHit] = useState(false);
   const [showDecl, setShowDecl] = useState(false); // 跌幅處置預設隱藏
+  const [ruleOpen, setRuleOpen] = useState(false);
   const [sortKey, setSortKey] = useState('boost');
   const dark = useDark();
   const devUrl = useBaseUrl('/dev/disposition_dry.json');
@@ -180,13 +181,15 @@ export default function DispositionPage() {
         <span className={s.meta} title={`過去一年 ${main.relN} 筆處置事件的中位數`}>相對成交值門檻 萬分之 {main.relThr?.toFixed(2)}</span>
       </div>
 
-      <div className={s.seg} role="tablist" aria-label="選擇策略">
-        {STRATEGIES.map((x) => <button key={x.key} type="button" className={strat === x.key ? s.on : ''} onClick={() => setStrat(x.key)} title={x.rule}>{x.label}<span className={s.segSub}>{x.short}</span></button>)}
+      <div className={s.stratRow}>
+        <div className={s.seg} role="tablist" aria-label="選擇策略">
+          {STRATEGIES.map((x) => <button key={x.key} type="button" className={strat === x.key ? s.on : ''} onClick={() => setStrat(x.key)} title={x.rule}>{x.label}<span className={s.segSub}>{x.short}</span></button>)}
+        </div>
+        <button type="button" className={s.ruleBtn} aria-expanded={ruleOpen} onClick={() => setRuleOpen((o) => !o)}>規則與回測 {ruleOpen ? '▴' : '▾'}</button>
       </div>
-      <details className={s.ruleBox}>
-        <summary>規則與回測</summary>
+      {ruleOpen && (
         <p className={s.rule}>{stratInfo.rule}。<br /><span className={s.soft}>回測（排除跌幅處置，{stratInfo.bt.note}）：IS 年化／回檔 {stratInfo.bt.is}，OOS {stratInfo.bt.oos}，實際成交勝率 {stratInfo.bt.win}；8/10–10/6 {stratInfo.bt.n1}，10/7 起 {stratInfo.bt.n2}</span><br /><span className={s.soft}>{RULE_TEXT}</span></p>
-      </details>
+      )}
       {!(mk.TAIEX?.up || mk.TPEx?.up) && <div className={s.notice}>上市、上櫃都在月線下，四個策略都暫停開新倉（已持有的照原規則出關賣出）。</div>}
 
       {/* 交易引導 */}
@@ -272,53 +275,6 @@ export default function DispositionPage() {
         <div className={s.legend}>✓ 符合條件、✗ 不符合。因子以處置第 {ENTRY_DAY - 1} 日收盤為準。報酬為第 {ENTRY_DAY} 日開盤買、出關日開盤賣（已扣成本，未出關者以最新收盤估）。點欄位標題可排序。</div>
       </section>
 
-      {/* 進場日比較（預設收合） */}
-      {(() => {
-        const done = hist?.done || [];
-        const live = (main.events || []).filter((e) => !e.exitPx && e.track && Object.keys(e.track).length);
-        const pick = (x) => (trkScope === 'decline' ? x.decline : trkScope === 'all' ? !x.decline : !!x.flags?.pick);
-        const items = [...done.filter(pick), ...(trkOpen ? live.filter(pick) : [])];
-        const tb = trackTable(items);
-        const isStrat = trkScope === 'strat';
-        const keyOf = (r) => (isStrat ? r.wStd : r.mean);
-        const best = tb.filter((r) => r.n >= 5).reduce((a, r) => (a == null || keyOf(r) > keyOf(a) ? r : a), null);
-        return (
-          <section className={s.card}>
-            <details>
-              <summary className={s.cardTitle}>進場日比較 <span className={s.sub}>每一檔都記錄「哪天開盤買、出關日開盤賣」，逐日累積（已完成 {done.length} 檔）</span></summary>
-              <div className={s.filters} style={{ marginTop: 8 }}>
-                <div className={s.seg}>
-                  {[['strat', '符合四個策略'], ['all', '全部處置股（不含跌幅）'], ['decline', '只看跌幅處置']].map(([k, l]) => <button key={k} type="button" className={trkScope === k ? s.on : ''} onClick={() => setTrkScope(k)}>{l}</button>)}
-                </div>
-                <label><input type="checkbox" checked={trkOpen} onChange={(e) => setTrkOpen(e.target.checked)} /> 含尚未出關（以最新收盤估）</label>
-              </div>
-              <div className={s.tableWrap}>
-                <table className={s.table}>
-                  <thead><tr><th>進場</th><th className={s.num}>筆數</th><th className={s.num}>勝率</th>
-                    {isStrat ? <><th className={s.num} title="依「標準」的部位倍數加權">標準／標準_槓 每筆</th><th className={s.num} title="依「加權」的部位倍數加權">加權／加權_槓 每筆</th><th className={s.num}>等權每筆</th></>
-                      : <><th className={s.num}>平均每筆</th><th className={s.num}>中位數</th></>}
-                    <th className={s.num}>t 值</th></tr></thead>
-                  <tbody>{tb.map((r) => (
-                    <tr key={r.k} className={best && best.k === r.k ? s.rowHit : ''}>
-                      <td>{trackLabel(r.k)}{r.k === ENTRY_DAY && <span className={s.soft}>（目前規則）</span>}{r.k === 4 && ENTRY_DAY !== 4 && <span className={s.soft}>（研究回測）</span>}</td>
-                      <td className={s.num}>{r.n}</td>
-                      <td className={s.num}>{r.win != null ? `${Math.round(r.win * 100)}%` : '—'}</td>
-                      {isStrat ? <><td className={`${s.num} ${cls(r.wStd)}`}>{pct(r.wStd, 2)}</td><td className={`${s.num} ${cls(r.wTier)}`}>{pct(r.wTier, 2)}</td><td className={`${s.num} ${cls(r.mean)}`}>{pct(r.mean, 2)}</td></>
-                        : <><td className={`${s.num} ${cls(r.mean)}`}>{pct(r.mean, 2)}</td><td className={`${s.num} ${cls(r.med)}`}>{pct(r.med, 2)}</td></>}
-                      <td className={s.num}>{r.t != null ? r.t.toFixed(1).replace('-', '−') : '—'}</td>
-                    </tr>
-                  ))}</tbody>
-                </table>
-              </div>
-              <div className={s.legend}>
-                出場一律為出關日開盤，已扣成本；藍底為目前平均最高（筆數 ≥ 5）。四個策略選的股票相同，只差部位倍數與資金上限，所以每筆報酬依部位倍數加權；槓桿版的每筆報酬與不借錢版相同，差在資金規模。<br />
-                「處置前 1–3 日」是事後已知會被處置才回頭算的，有選樣偏誤，只能參考。
-              </div>
-            </details>
-          </section>
-        );
-      })()}
-
       {/* 自動模擬：四個策略 */}
       <section className={s.card}>
         <h2 className={s.cardTitle}>自動模擬 <span className={s.sub}>{sims?.S1 ? `${sims.S1.startDate} 起，四個帳戶各 ${money(sims.S1.startEquity)} 元，每日收盤後依規則自動買賣（成本與借款利息已扣）` : '尚未開始'}</span></h2>
@@ -374,6 +330,53 @@ export default function DispositionPage() {
           </>
         )}
       </section>
+
+      {/* 進場日比較（預設收合） */}
+      {(() => {
+        const done = hist?.done || [];
+        const live = (main.events || []).filter((e) => !e.exitPx && e.track && Object.keys(e.track).length);
+        const pick = (x) => (trkScope === 'decline' ? x.decline : trkScope === 'all' ? !x.decline : !!x.flags?.pick);
+        const items = [...done.filter(pick), ...(trkOpen ? live.filter(pick) : [])];
+        const tb = trackTable(items);
+        const isStrat = trkScope === 'strat';
+        const keyOf = (r) => (isStrat ? r.wStd : r.mean);
+        const best = tb.filter((r) => r.n >= 5).reduce((a, r) => (a == null || keyOf(r) > keyOf(a) ? r : a), null);
+        return (
+          <section className={s.card}>
+            <details>
+              <summary className={s.cardTitle}>進場日比較 <span className={s.sub}>每一檔都記錄「哪天開盤買、出關日開盤賣」，逐日累積（已完成 {done.length} 檔）</span></summary>
+              <div className={s.filters} style={{ marginTop: 8 }}>
+                <div className={s.seg}>
+                  {[['strat', '符合四個策略'], ['all', '全部處置股（不含跌幅）'], ['decline', '只看跌幅處置']].map(([k, l]) => <button key={k} type="button" className={trkScope === k ? s.on : ''} onClick={() => setTrkScope(k)}>{l}</button>)}
+                </div>
+                <label><input type="checkbox" checked={trkOpen} onChange={(e) => setTrkOpen(e.target.checked)} /> 含尚未出關（以最新收盤估）</label>
+              </div>
+              <div className={s.tableWrap}>
+                <table className={s.table}>
+                  <thead><tr><th>進場</th><th className={s.num}>筆數</th><th className={s.num}>勝率</th>
+                    {isStrat ? <><th className={s.num} title="依「標準」的部位倍數加權">標準／標準_槓 每筆</th><th className={s.num} title="依「加權」的部位倍數加權">加權／加權_槓 每筆</th><th className={s.num}>等權每筆</th></>
+                      : <><th className={s.num}>平均每筆</th><th className={s.num}>中位數</th></>}
+                    <th className={s.num}>t 值</th></tr></thead>
+                  <tbody>{tb.map((r) => (
+                    <tr key={r.k} className={best && best.k === r.k ? s.rowHit : ''}>
+                      <td>{trackLabel(r.k)}{r.k === ENTRY_DAY && <span className={s.soft}>（目前規則）</span>}{r.k === 4 && ENTRY_DAY !== 4 && <span className={s.soft}>（研究回測）</span>}</td>
+                      <td className={s.num}>{r.n}</td>
+                      <td className={s.num}>{r.win != null ? `${Math.round(r.win * 100)}%` : '—'}</td>
+                      {isStrat ? <><td className={`${s.num} ${cls(r.wStd)}`}>{pct(r.wStd, 2)}</td><td className={`${s.num} ${cls(r.wTier)}`}>{pct(r.wTier, 2)}</td><td className={`${s.num} ${cls(r.mean)}`}>{pct(r.mean, 2)}</td></>
+                        : <><td className={`${s.num} ${cls(r.mean)}`}>{pct(r.mean, 2)}</td><td className={`${s.num} ${cls(r.med)}`}>{pct(r.med, 2)}</td></>}
+                      <td className={s.num}>{r.t != null ? r.t.toFixed(1).replace('-', '−') : '—'}</td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+              </div>
+              <div className={s.legend}>
+                出場一律為出關日開盤，已扣成本；藍底為目前平均最高（筆數 ≥ 5）。四個策略選的股票相同，只差部位倍數與資金上限，所以每筆報酬依部位倍數加權；槓桿版的每筆報酬與不借錢版相同，差在資金規模。<br />
+                「處置前 1–3 日」是事後已知會被處置才回頭算的，有選樣偏誤，只能參考。
+              </div>
+            </details>
+          </section>
+        );
+      })()}
 
     </div>
   );
