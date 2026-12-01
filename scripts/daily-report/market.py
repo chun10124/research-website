@@ -58,6 +58,25 @@ def fetch_intraday(data_date):
     except Exception:
         return []
 
+def _get_retry(url, waits=(10, 30)):
+    """交易所端點偶發的暫時性錯誤退讓重試：3xx 轉址失敗、429、5xx、逾時／連線錯誤。
+       2026-12-01 價格報告 16:30 打 TWSE rwd MI_INDEX?type=MS 收到 307，整份報告中斷且未寄信；
+       同一端點事後重打為 200。重試用完仍失敗照常拋出，由呼叫端決定留白。"""
+    import time
+    for i, w in enumerate((0,) + tuple(waits)):
+        if w:
+            print(f'[market] ⚠️ {url[:70]}… 失敗（{err}），{w} 秒後第 {i} 次重試', flush=True)
+            time.sleep(w)
+        try:
+            return get(url)
+        except urllib.error.HTTPError as e:
+            err = f'HTTP {e.code}'
+            if not (300 <= e.code < 400 or e.code == 429 or e.code >= 500) or i == len(waits): raise
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:   # ValueError：回應非 JSON
+            err = type(e).__name__
+            if i == len(waits): raise
+
+
 _TAIEX_CACHE = {}   # {抓取年數: 日線清單}；同一次執行只打一次 Yahoo
 
 
@@ -264,54 +283,73 @@ def fetch(data_date):
     # 同一時刻 rwd 已有 9/7。回應帶 no-cache 且無 Last-Modified，是上游產製落後而非快取。
     # 漲跌百分比 FMTQIK 沒有，用「漲跌點數 ÷ 前一交易日收盤」自己算——
     # 以 9/4 回推 693.47/45857.66 = 1.512%，與官方公告的 1.51 對得起來。
-    q = _fmtqik(data_date[:7].replace('-', ''), need=data_date).get(data_date)
+    try:
+        q = _fmtqik(data_date[:7].replace('-', ''), need=data_date).get(data_date)
+    except Exception as e:
+        print(f'[market] ⚠️ FMTQIK 抓取失敗：{e}', flush=True)
+        q = None
     if q and q['close'] is not None and q['chg'] is not None:
         prev = q['close'] - q['chg']
         out['taiex'] = {'close': q['close'], 'chg': q['chg'],
                         'pct': (q['chg'] / prev * 100) if prev else 0.0}
     else:
         out['warnings'].append(f'FMTQIK 查無 {data_date} 加權指數，改用 openapi MI_INDEX')
-        twse_idx = get('https://openapi.twse.com.tw/v1/exchangeReport/MI_INDEX')
-        row = next((r for r in twse_idx if r.get('指數') == '發行量加權股價指數'), None)
-        if row:
-            sign = -1 if row.get('漲跌', '+').strip() == '-' else 1
-            out['taiex'] = {'close': float(row['收盤指數'].replace(',', '')),
-                            'chg': sign * float(row['漲跌點數'].replace(',', '')),
-                            'pct': sign * float(row['漲跌百分比'])}
-            d = roc_to_ymd(row['日期'])
-            if d != data_date: out['warnings'].append(f'加權指數日期 {d} 與報告資料日 {data_date} 不符')
+        try:
+            twse_idx = _get_retry('https://openapi.twse.com.tw/v1/exchangeReport/MI_INDEX')
+            row = next((r for r in twse_idx if r.get('指數') == '發行量加權股價指數'), None)
+            if row:
+                sign = -1 if row.get('漲跌', '+').strip() == '-' else 1
+                out['taiex'] = {'close': float(row['收盤指數'].replace(',', '')),
+                                'chg': sign * float(row['漲跌點數'].replace(',', '')),
+                                'pct': sign * float(row['漲跌百分比'])}
+                d = roc_to_ymd(row['日期'])
+                if d != data_date: out['warnings'].append(f'加權指數日期 {d} 與報告資料日 {data_date} 不符')
+        except Exception as e:
+            out['warnings'].append(f'加權指數無法取得（{type(e).__name__}: {str(e)[:60]}）')
+
+    # 以下各來源各自防呆：單一來源失效（重試用完）只讓該格顯示「無法取得」，報告照常產出寄出。
+    # 缺的欄位不寫入 out（不要寫 0），報告與信件端以「鍵不存在」判斷無法取得。
 
     # ── 上市漲跌家數（取「股票」欄）──
     y = data_date.replace('-', '')
-    ms = get(f'https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date={y}&type=MS&response=json')
-    tbl = next((t for t in ms.get('tables', []) if t.get('title') == '漲跌證券數合計'), None)
-    if tbl:
+    try:
+        ms = _get_retry(f'https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date={y}&type=MS&response=json')
+        tbl = next((t for t in ms.get('tables', []) if t.get('title') == '漲跌證券數合計'), None)
+        if not tbl: raise ValueError('回應中沒有「漲跌證券數合計」表')
         col = tbl['fields'].index('股票')
         m = {r[0]: r[col] for r in tbl['data']}
         up,  ulim = parse_pair(m.get('上漲(漲停)', '0'))
         dn,  dlim = parse_pair(m.get('下跌(跌停)', '0'))
         flat, _   = parse_pair(m.get('持平', '0'))
         out['twse'] = {'up': up, 'limit_up': ulim, 'down': dn, 'limit_down': dlim, 'flat': flat}
+    except Exception as e:
+        out['warnings'].append(f'上市漲跌家數無法取得（{type(e).__name__}: {str(e)[:60]}）')
 
     # ── 櫃買指數 + 漲跌家數 ──
-    tp = get('https://www.tpex.org.tw/openapi/v1/tpex_mainborad_highlight')
-    r = tp[0] if isinstance(tp, list) else tp
-    out['tpex_index'] = {'close': float(r['CloseIndex']), 'chg': float(r['IndexChange'])}
-    prev = out['tpex_index']['close'] - out['tpex_index']['chg']
-    out['tpex_index']['pct'] = out['tpex_index']['chg'] / prev * 100 if prev else None
-    out['tpex'] = {'up': int(r['PriceRiseCompanyNumbers']), 'limit_up': int(r['LimitUpCompanyNumbers']),
-                   'down': int(r['PriceDeclineCompanyNumbers']), 'limit_down': int(r['LimitDownCompanyNumbers']),
-                   'flat': int(r['PriceFlatCompanyNumbers'])}
-    d = roc_to_ymd(r['Date'])
-    if d != data_date: out['warnings'].append(f'櫃買資料日期 {d} 與報告資料日 {data_date} 不符')
+    try:
+        tp = _get_retry('https://www.tpex.org.tw/openapi/v1/tpex_mainborad_highlight')
+        r = tp[0] if isinstance(tp, list) else tp
+        idx = {'close': float(r['CloseIndex']), 'chg': float(r['IndexChange'])}
+        prev = idx['close'] - idx['chg']
+        idx['pct'] = idx['chg'] / prev * 100 if prev else None
+        cnt = {'up': int(r['PriceRiseCompanyNumbers']), 'limit_up': int(r['LimitUpCompanyNumbers']),
+               'down': int(r['PriceDeclineCompanyNumbers']), 'limit_down': int(r['LimitDownCompanyNumbers']),
+               'flat': int(r['PriceFlatCompanyNumbers'])}
+        out['tpex_index'], out['tpex'] = idx, cnt
+        d = roc_to_ymd(r['Date'])
+        if d != data_date: out['warnings'].append(f'櫃買資料日期 {d} 與報告資料日 {data_date} 不符')
+    except Exception as e:
+        out['warnings'].append(f'櫃買指數與漲跌家數無法取得（{type(e).__name__}: {str(e)[:60]}）')
 
     out['intraday'] = fetch_intraday(data_date)
     if not out['intraday']:
         out['warnings'].append('當日分時走勢抓取失敗，封面走勢圖將留白')
 
-    a, b = out.get('twse', {}), out.get('tpex', {})
-    out['total'] = {k: (a.get(k) or 0) + (b.get(k) or 0)
-                    for k in ('up', 'limit_up', 'down', 'limit_down', 'flat')}
+    # 合計只在上市、上櫃都有時才算——缺一邊的「合計」會被誤讀成全市場
+    a, b = out.get('twse'), out.get('tpex')
+    if a and b:
+        out['total'] = {k: (a.get(k) or 0) + (b.get(k) or 0)
+                        for k in ('up', 'limit_up', 'down', 'limit_down', 'flat')}
     return out
 
 if __name__ == '__main__':

@@ -258,6 +258,9 @@ def cover(pdf, mkt, sections, data_date, taiex=None, amount=None, conf_ok=True, 
     for y0, lbl, d in ((.780, '加權指數', tx), (.700, '櫃買指數', tp)):
         col = R if (d.get('chg') or 0) >= 0 else G
         fig.text(L, y0, lbl, fontsize=11.5, color=MUTED)
+        if d.get('close') is None:            # 來源失效：不要畫 0.00 冒充真實數字
+            fig.text(L + .092, y0 - .005, '無法取得', fontsize=13, color=MUTED)
+            continue
         fig.text(L + .092, y0 - .012, f"{d.get('close', 0):,.2f}", fontsize=21, fontweight='bold')
         fig.text(L + .232, y0 - .005, f"{d.get('chg', 0):+,.2f}", fontsize=13,
                  color=col, fontweight='bold')
@@ -268,6 +271,11 @@ def cover(pdf, mkt, sections, data_date, taiex=None, amount=None, conf_ok=True, 
     ax2 = fig.add_axes([.140, .420, .335, .175])
     for i, (lbl, d) in enumerate((('合計', mkt.get('total', {})), ('上櫃', mkt.get('tpex', {})),
                                   ('上市', mkt.get('twse', {})))):
+        if not d:                             # 來源失效（合計則是缺任一邊）：該列不畫長條
+            ax2.text(-.275, i, lbl, ha='left', va='center', fontsize=11,
+                     fontweight='bold' if lbl == '合計' else 'normal')
+            ax2.text(.5, i, '無法取得', ha='center', va='center', fontsize=10, color='#999')
+            continue
         up, dn, fl = d.get('up', 0), d.get('down', 0), d.get('flat', 0)
         lu, ld = d.get('limit_up') or 0, d.get('limit_down') or 0
         tot = max(1, up + dn + fl)

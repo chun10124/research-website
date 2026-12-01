@@ -40,13 +40,19 @@ def build(kind, date, pdf_path=None, stale=None, market=None, blocks=None):
 
     lines = [f'{date}　{label}', f'（{subtitle}）', '']
     if market:
-        t, p = market.get('taiex') or {}, market.get('tpex_index') or {}
-        lines += [f"加權指數　{t.get('close', 0):,.2f}　{t.get('chg', 0):+,.2f}　{t.get('pct', 0):+.2f}%",
-                  f"櫃買指數　{p.get('close', 0):,.2f}　{p.get('chg', 0):+,.2f}　{p.get('pct', 0):+.2f}%"]
-        tot = market.get('total') or {}
-        lines += [f"漲跌家數　上漲 {tot.get('up', 0):,}（漲停 {tot.get('limit_up', 0)}）　"
-                  f"下跌 {tot.get('down', 0):,}（跌停 {tot.get('limit_down', 0)}）　"
-                  f"平盤 {tot.get('flat', 0):,}", '']
+        def idx_line(lbl, d):
+            if d.get('close') is None: return f'{lbl}　無法取得'
+            return f"{lbl}　{d['close']:,.2f}　{d.get('chg') or 0:+,.2f}　{d.get('pct') or 0:+.2f}%"
+        lines += [idx_line('加權指數', market.get('taiex') or {}),
+                  idx_line('櫃買指數', market.get('tpex_index') or {})]
+        tot = market.get('total')
+        if tot:
+            lines += [f"漲跌家數　上漲 {tot.get('up', 0):,}（漲停 {tot.get('limit_up', 0)}）　"
+                      f"下跌 {tot.get('down', 0):,}（跌停 {tot.get('limit_down', 0)}）　"
+                      f"平盤 {tot.get('flat', 0):,}"]
+        else:
+            lines += ['漲跌家數　無法取得（上市或上櫃來源失效）']
+        lines += [f"⚠️ {w}" for w in market.get('warnings', [])] + ['']
     if blocks:
         for name, n in blocks.items():
             lines.append(f'{name}　{n} 檔')
