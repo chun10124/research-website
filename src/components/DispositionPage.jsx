@@ -17,7 +17,7 @@ const md = (d) => (d ? d.slice(5).replace('-', '/') : '—');
 const flagOf = (e, k) => !!e.flags?.[k];
 
 /* ── 小元件 ─────────────────────────────────────────────── */
-// 四個策略：同一加碼方式同色（標準藍、加權橘），槓桿版用虛線
+// 四個策略：同一加碼方式同色（固定藍、累進橘），槓桿版用虛線
 const SIM_STYLE = { S1: { hue: 0, dash: '' }, S2: { hue: 0, dash: '6 4' }, S3: { hue: 1, dash: '' }, S4: { hue: 1, dash: '6 4' } };
 function useDark() {
   const [dark, setDark] = useState(false);
@@ -354,7 +354,7 @@ export default function DispositionPage() {
               <div className={s.tableWrap}>
                 <table className={s.table}>
                   <thead><tr><th>進場</th><th className={s.num}>筆數</th><th className={s.num}>勝率</th>
-                    {isStrat ? <><th className={s.num} title="依「標準」的部位倍數加權">標準／標準_槓 每筆</th><th className={s.num} title="依「加權」的部位倍數加權">加權／加權_槓 每筆</th><th className={s.num}>等權每筆</th></>
+                    {isStrat ? <><th className={s.num} title="依「固定」的部位倍數加權">固定／固定_槓 每筆</th><th className={s.num} title="依「累進」的部位倍數加權">累進／累進_槓 每筆</th><th className={s.num}>等權每筆</th></>
                       : <><th className={s.num}>平均每筆</th><th className={s.num}>中位數</th></>}
                     <th className={s.num}>t 值</th></tr></thead>
                   <tbody>{tb.map((r) => (
